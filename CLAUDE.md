@@ -64,10 +64,18 @@ Low-pass filtre fonksiyonu yok; yumuşatma için `ma()` kullanılıyor.
 
 ## Alarm: iki kademe (UYARI + ALARM)
 
-- Sensör başına iki eşik çifti: **ALARM** `amin`/`amax` (kırmızı, sert kare dalga siren her 1 sn, `beep`) ve **UYARI** `wmin`/`wmax` (sarı, yumuşak sinüs "ding-dong" her 3 sn, `chime`, alarm sesinin yarısı). Kartta iki satır: ALARM (`.lo/.hi`) ve UYARI (`.wlo/.whi`, `.lrow.wrow`).
+- Sensör başına iki eşik çifti: **ALARM** `amin`/`amax` (kırmızı; `beep`: iki kez yükselen 700→1700 Hz testere+kare siren, tanh distorsiyon, her 1 sn — atonal, korkutucu) ve **UYARI** `wmin`/`wmax` (sarı; `chime`: 988 Hz üçgen dalga "ding-ding" zil + oktav harmonik, her 2,5 sn — melodik). İkisi de `sndOut` (kompresör) üzerinden tam ses seviyesinde çalar. Kartta iki satır: ALARM (`.lo/.hi`) ve UYARI (`.wlo/.whi`, `.lrow.wrow`).
 - `levelOf(sid, v)`: 2 = alarm eşiği dışında, 1 = uyarı eşiği dışında, 0 = normal; **ALARM önceliklidir**. `isOut` = seviye 2 (geriye uyum). Her kademenin kendi tutma sayacı var (`ALARM_TO`, `WARN_TO`, 3 sn). `ALARM` = kırmızılar, `WARN` = yalnız sarılar; `syncBeep` sesi seçer (`ALMODE`). Alarm tutması bitince değer hâlâ uyarı bölgesindeyse sarıya düşer.
 - Grafikte ALARM eşiği kırmızı uzun kesikli, UYARI eşiği sarı kısa kesikli çizgi.
 - API: `/api/sensors/{id}/limits?min=&max=&wmin=&wmax=`, webhook ve bulk'ta `wmin`/`wmax`; preset `wmin`/`wmax` taşır.
+
+## Eğim / eğilim aracı (grafik başına)
+
+- Grafik başlığında "Egim" düğmesi → seçim modu (imleç `copy`). Veri noktasına tıklanır, imleç en yakın noktaya yapışır (`fitNearest`, 28 px, tuval pikseliyle: MiniPlot ve gerçek uPlot'ta aynı). İlk nokta seriyi kilitler. En fazla 4 nokta; aynı noktaya tekrar tık kaldırır.
+- 2 nokta: doğru + eğim (birim/dk ve birim/s). 3–4 nokta: hepsinden geçen polinom (Lagrange, normalize zaman; `fitModel`). Formül gösterilmez.
+- Çizim `drawFit` (draw kancası): geçmiş soluk kesikli, seçilen aralık düz, **TAHMİN** (son noktanın sağı) belirgin kesikli + hafif mavi zemin. Görünen aralık verinin sonuna dayalıysa X ekseni %25 ileri uzatılır (`extendForFit`, canlıda her yenilemede). Rozet (`.fitbadge`): eğim/eğri + sağ kenardaki tahmin değeri + ✕.
+- Seçim modunda tıklama/çift tık zoom'a gitmez (host'ta capture + stopPropagation); mod kapalıyken davranış aynı. Esc modu kapatır (çizim kalır), ✕ temizler, seri grafikten çıkarılırsa çizim kendiliğinden kalkar. Preset'e kaydedilmez.
+- Maliyet: yalnızca seçim varken ~genişlik/3 noktada hesap; ölçüm grafik başına ~0,07 ms ek.
 
 ## Soğutucu: `r1233zde_satTemp(P)`
 
@@ -88,7 +96,7 @@ Ortamda FastAPI olmadığında çalışsın diye shim'ler kullanıldı:
 - `serve_test.py`: fastapi/pydantic/httpx/uvicorn için asgari shim kurar, **gerçek** `main.py`'yi stdlib http.server ile 8989'da servis eder. `python tests/serve_test.py [port]`
 - `stub.py`: arayüzü test etmek için sahte (eski) sunucu; `serve_test.py` tercih edin.
 - Python birim testleri: `python tests/test_backend.py` (91 test), `python tests/test_source.py` (47 test). Son durum: hepsi geçiyor.
-- Tarayıcı testleri (Node + Playwright, sunucu 8989'da açık olmalı): `test_ui.js`, `test_fx.js` (126), `test_ma.js` (34), `test_alarm_regress.js` (25), `test_pool_order.js` (20, sıralama / yeni kart üstte / havuz dışı sensör / preset sırası), `test_alarm2.js` (39; iki kademe + `r1233zde_satTemp`), `test_materials.js` (31; WebSocket kontrolü olduğu için **gerçek** `python main.py` ile çalıştırın, shim WS desteklemez), `test.js`. Bilinen: `test_ui.js` alarm bölümü değerleri `/api/test/force` ile zorlar; bu uç yalnızca `stub.py`'de var, `serve_test.py` ile o bölüm rastgele MOCK dalgalarıyla koşar ve sonuç her çalıştırmada değişir (deterministik karşılıkları: `test_alarm_regress.js`, `test_alarm2.js`). `test.js` 7. bölümde önceden beri kalan hata var. `shot*.js` ekran görüntüsü alır → `tests/out/`.
+- Tarayıcı testleri (Node + Playwright, sunucu 8989'da açık olmalı): `test_ui.js`, `test_fx.js` (126), `test_ma.js` (34), `test_alarm_regress.js` (25), `test_pool_order.js` (20, sıralama / yeni kart üstte / havuz dışı sensör / preset sırası), `test_alarm2.js` (39; iki kademe + `r1233zde_satTemp`), `test_fit.js` (27; eğim/eğri aracı, gerçek fare tıklamalarıyla), `test_materials.js` (31; WebSocket kontrolü olduğu için **gerçek** `python main.py` ile çalıştırın, shim WS desteklemez), `test.js`. Bilinen: `test_ui.js` alarm bölümü değerleri `/api/test/force` ile zorlar; bu uç yalnızca `stub.py`'de var, `serve_test.py` ile o bölüm rastgele MOCK dalgalarıyla koşar ve sonuç her çalıştırmada değişir (deterministik karşılıkları: `test_alarm_regress.js`, `test_alarm2.js`). `test.js` 7. bölümde önceden beri kalan hata var. `shot*.js` ekran görüntüsü alır → `tests/out/`.
 - `demo_queries.py`: P1/T3/N5 için üretilen InfluxQL sorgularını yazdırır (InfluxDB'ye bağlanmaz).
 
 Gerçek FastAPI kuruluysa doğrudan `python main.py` ile de test edilebilir.
