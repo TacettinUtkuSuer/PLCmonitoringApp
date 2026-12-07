@@ -757,6 +757,14 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
   border-bottom:1px solid var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .infobar .k{color:var(--dim)}
 .plot{flex:1;min-height:0;position:relative;overflow:hidden}
+.plot.picking,.plot.picking *{cursor:copy !important}
+.btn.fitb.on{background:#16354e;border-color:var(--accent);color:#fff}
+.fitbadge{position:absolute;left:64px;top:4px;z-index:6;display:flex;align-items:center;gap:6px;max-width:calc(100% - 130px);
+  background:rgba(13,16,23,.9);border:1px solid var(--line);border-radius:4px;padding:2px 4px 2px 7px;
+  font:11px/1.5 Consolas,"Courier New",monospace;color:var(--txt);pointer-events:auto}
+.fitbadge .ft{overflow-wrap:anywhere}
+.fitbadge .k{color:var(--dim)}
+.fitbadge .warn{color:var(--warn)}
 .uplot{font-family:inherit}
 .u-select{background:rgba(78,161,255,.18);border:1px solid rgba(78,161,255,.55)}
 
@@ -3329,9 +3337,25 @@ window.audioCtx = function () {
   return window.ACTX;
 };
 
-/* ALARM: UC DARBELI IKI TONLU SIREN -- fabrika gurultusunde bile fark edilir.
-   Kare dalga + hafif detune ikinci osilator sert/tiz bir tini verir;
-   yuksek frekanslar (1050/1480 Hz) kulagin en duyarli oldugu banttadir. */
+/* Ortak ses zinciri: kaynaklar -> master (ses seviyesi) -> kompresor -> hoparlor.
+   Kompresor tepe noktalarini bastirip ortalama yuksekligi artirir: ayni ses
+   seviyesinde cok daha DUYULUR olur ve hoparloru patlatmaz. */
+window.sndOut = function (ctx, gain) {
+  var comp = ctx.createDynamicsCompressor();
+  comp.threshold.value = -24; comp.knee.value = 6; comp.ratio.value = 8;
+  comp.attack.value = 0.002; comp.release.value = 0.12;
+  var master = ctx.createGain();
+  master.gain.value = gain;
+  master.connect(comp);
+  comp.connect(ctx.destination);
+  return master;
+};
+
+/* ALARM: "korkutucu" -- iki kez hizla YUKSELEN siren (whoop) + sert distorsiyon.
+   Testere + kare dalga, tanh ile kirpilir (cizik, aci bir tini); 700->1700 Hz
+   suprulme kulagin en hassas bandindan gecer. Saniyede bir tekrar: ses hic
+   kesilmeden "uluyormus" gibi algilanir. Tamamen ATONAL -> uyari sesinden
+   (melodik zil) ilk duyusta ayirt edilir. */
 window.beep = function () {
   if (window.MUTED) return;
   var ctx = window.audioCtx();
@@ -3340,62 +3364,69 @@ window.beep = function () {
   try {
     var vol = Math.max(0, Math.min(1, window.ALARM_VOL));
     if (vol <= 0) return;
+    var out = window.sndOut(ctx, vol);
 
-    var master = ctx.createGain();
-    master.gain.value = vol;
-    master.connect(ctx.destination);
+    var shaper = ctx.createWaveShaper();
+    if (!window.ALCURVE) {
+      var n = 1024, c = new Float32Array(n);
+      for (var i = 0; i < n; i++) { var x = i / (n - 1) * 2 - 1; c[i] = Math.tanh(4 * x); }
+      window.ALCURVE = c;
+    }
+    shaper.curve = window.ALCURVE;
+    shaper.connect(out);
 
-    var PULSES = [{ f: 1046, d: 0.14 }, { f: 1480, d: 0.14 }, { f: 1046, d: 0.16 }];
     var t = ctx.currentTime + 0.02;
-
-    PULSES.forEach(function (p) {
-      [0, 9].forEach(function (detune) {          /* 2 osilator -> daha sert tini */
+    [0, 0.46].forEach(function (off) {            /* iki "whoop" */
+      var t0 = t + off, dur = 0.42;
+      [['sawtooth', 0], ['square', 7]].forEach(function (w) {
         var o = ctx.createOscillator(), g = ctx.createGain();
-        o.type = 'square';
-        o.frequency.value = p.f + detune;
-        g.gain.setValueAtTime(0.0001, t);
-        g.gain.exponentialRampToValueAtTime(0.85, t + 0.006);
-        g.gain.setValueAtTime(0.85, t + p.d - 0.015);
-        g.gain.exponentialRampToValueAtTime(0.0001, t + p.d);
-        o.connect(g); g.connect(master);
-        o.start(t);
-        o.stop(t + p.d + 0.02);
+        o.type = w[0];
+        o.frequency.setValueAtTime(700 + w[1], t0);
+        o.frequency.exponentialRampToValueAtTime(1700 + w[1], t0 + dur);
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.exponentialRampToValueAtTime(0.6, t0 + 0.01);
+        g.gain.setValueAtTime(0.6, t0 + dur - 0.03);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+        o.connect(g); g.connect(shaper);
+        o.start(t0);
+        o.stop(t0 + dur + 0.02);
       });
-      t += p.d + 0.05;                            /* darbeler arasi kisa sessizlik */
     });
   } catch (e) {}
 };
 
-/* UYARI: yumusak iki notali "ding-dong" -- sinus dalga, orta frekans (660 -> 523 Hz),
-   yavas sonumleme ve alarmin yarisi kadar ses. Dikkat ceker ama korkutmaz. */
+/* UYARI: yuksek ve net ama KORKUTMAYAN "ding-ding" zil -- iki ayni yuksek nota
+   (988 Hz, B5) + bir oktav ust harmonik, ucgen dalga, hizli atak / uzun sonum.
+   MELODIK ve aralikli (2.5 sn) -> alarmin kesintisiz atonal sireninden kolayca
+   ayrilir. Kompresorle alarm kadar YUKSEK duyulur. */
 window.chime = function () {
   if (window.MUTED) return;
   var ctx = window.audioCtx();
   if (!ctx) return;
   if (ctx.state === 'suspended') { try { ctx.resume(); } catch (e) {} }
   try {
-    var vol = Math.max(0, Math.min(1, window.ALARM_VOL)) * 0.5;
+    var vol = Math.max(0, Math.min(1, window.ALARM_VOL));
     if (vol <= 0) return;
-    var master = ctx.createGain();
-    master.gain.value = vol;
-    master.connect(ctx.destination);
+    var out = window.sndOut(ctx, vol);
     var t = ctx.currentTime + 0.02;
-    [{ f: 660, d: 0.45 }, { f: 523, d: 0.7 }].forEach(function (n) {
-      var o = ctx.createOscillator(), g = ctx.createGain();
-      o.type = 'sine';
-      o.frequency.value = n.f;
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.exponentialRampToValueAtTime(0.7, t + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + n.d);
-      o.connect(g); g.connect(master);
-      o.start(t);
-      o.stop(t + n.d + 0.02);
-      t += 0.32;
+    [0, 0.28].forEach(function (off) {
+      var t0 = t + off;
+      [[988, 'triangle', 0.9, 0.9], [1976, 'sine', 0.3, 0.5]].forEach(function (h) {
+        var o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = h[1];
+        o.frequency.value = h[0];
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.exponentialRampToValueAtTime(h[2], t0 + 0.008);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + h[3]);
+        o.connect(g); g.connect(out);
+        o.start(t0);
+        o.stop(t0 + h[3] + 0.02);
+      });
     });
   } catch (e) {}
 };
 
-/* Calan sesi duruma esle: ALARM varsa siren (1 sn), yalnizca UYARI varsa chime (3 sn) */
+/* Calan sesi duruma esle: ALARM varsa siren (her 1 sn), yalnizca UYARI varsa zil (2.5 sn) */
 window.syncBeep = function () {
   var any = false, anyW = false, k;
   for (k in window.ALARM) { if (window.ALARM[k]) { any = true; break; } }
@@ -3412,7 +3443,7 @@ window.startBeep = function (mode) {
   window.ALMODE = mode;
   var fn = mode === 'warn' ? window.chime : window.beep;
   fn();
-  window.ALTIMER = setInterval(fn, mode === 'warn' ? 3000 : 1000);   /* israrli tekrar */
+  window.ALTIMER = setInterval(fn, mode === 'warn' ? 2500 : 1000);   /* israrli tekrar */
 };
 
 window.stopBeep = function () {
@@ -3506,6 +3537,330 @@ window.drawLimits = function (C, u) {
     });
   } catch (e) {}
   ctx.setLineDash([]);
+  ctx.globalAlpha = 1;
+  ctx.restore();
+};
+
+/* ======================================================================================
+   3e) EGIM / EGILIM ARACI  (grafik basina bir tane)
+   --------------------------------------------------------------------------------------
+   "Egim" dugmesi -> secim modu: grafikte 2-4 VERI NOKTASINA tiklanir (imlec en yakin
+   noktaya yapisir; ilk nokta seriyi kilitler, digerleri ayni seriden secilir).
+     2 nokta : dogru + EGIM degeri (birim/dk, birim/s)
+     3-4 nokta: noktalarin hepsinden gecen egri
+   Cizgi gecmise soluk, ileriye (TAHMIN) belirgin cizilir; X ekseni ileriye uzatilir.
+   Ayni noktaya tekrar tiklamak onu kaldirir; rozetteki X ya da Esc ile temizlenir.
+   Hafif: yalnizca secim varken ~genislik/3 noktada hesap yapilir, veri cekmez.
+   ====================================================================================== */
+window.FIT_MAX = 4;
+window.FIT_SNAP = 28;          /* px: tiklamanin veri noktasina yapisma yaricapi */
+window.FIT_FUTURE = 0.25;      /* X ekseni gorunen genisligin %25'i kadar ileri uzatilir */
+
+/* Fare olayini tuval pikseline cevir (MiniPlot ve gercek uPlot'ta ayni sonuc) */
+window.fitEvPos = function (u, ev) {
+  var cv = u.ctx && u.ctx.canvas;
+  if (!cv) return null;
+  var r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+  return { x: (ev.clientX - r.left) * d, y: (ev.clientY - r.top) * d, d: d };
+};
+
+/* Tiklanan yere en yakin VERI NOKTASI (yalnizca onlySid serisinden, verilirse) */
+window.fitNearest = function (C, ev, onlySid) {
+  var u = C.u;
+  if (!u || !u.bbox || !u.data || !u.data[0] || !u.data[0].length) return null;
+  var p = window.fitEvPos(u, ev);
+  if (!p) return null;
+  var bb = u.bbox;
+  if (p.x < bb.left || p.x > bb.left + bb.width || p.y < bb.top || p.y > bb.top + bb.height) return null;
+  var xs = u.data[0], n = xs.length, R = window.FIT_SNAP * p.d;
+  var toT = function (cx) { return u.posToVal((cx - bb.left) / p.d, 'x'); };
+  var lower = function (t) {
+    var lo = 0, hi = n;
+    while (lo < hi) { var m = (lo + hi) >> 1; if (xs[m] < t) lo = m + 1; else hi = m; }
+    return lo;
+  };
+  var i0 = Math.max(0, lower(toT(p.x - R)) - 1), i1 = Math.min(n - 1, lower(toT(p.x + R)) + 1);
+  var step = Math.max(1, Math.ceil((i1 - i0) / 400));           /* cok yogun veride sinirla */
+  var best = null, bestD = R;
+  C.series.forEach(function (s, k) {
+    if (onlySid && s.sensor_id !== onlySid) return;
+    var ys = u.data[k + 1];
+    if (!ys) return;
+    for (var i = i0; i <= i1; i += step) {
+      var v = ys[i];
+      if (v == null || !isFinite(v)) continue;
+      var X = u.valToPos(xs[i], 'x', true), Y = u.valToPos(v, s.axis, true);
+      var dd = Math.sqrt((X - p.x) * (X - p.x) + (Y - p.y) * (Y - p.y));
+      if (dd < bestD) { bestD = dd; best = { sid: s.sensor_id, axis: s.axis, t: xs[i], v: v }; }
+    }
+  });
+  return best;
+};
+
+/* Noktalardan model: 2 nokta dogru, 3-4 nokta hepsinden gecen polinom (Lagrange).
+   Zaman normalize edilir (sayisal kararlilik). */
+window.fitModel = function (pts) {
+  var n = pts.length;
+  if (n < 2) return null;
+  var t0 = pts[0].t, sp = (pts[n - 1].t - t0) || 1;
+  var xs = pts.map(function (q) { return (q.t - t0) / sp; }), ys = pts.map(function (q) { return q.v; });
+  var f = function (t) {
+    var x = (t - t0) / sp, sum = 0;
+    for (var i = 0; i < n; i++) {
+      var L = 1;
+      for (var j = 0; j < n; j++) if (j !== i) L *= (x - xs[j]) / (xs[i] - xs[j]);
+      sum += ys[i] * L;
+    }
+    return sum;
+  };
+  return { f: f, slope: n === 2 ? (ys[1] - ys[0]) / (pts[1].t - pts[0].t) : null,
+           tmin: pts[0].t, tmax: pts[n - 1].t };
+};
+
+window.fitSeries = function (C) {
+  if (!C.fit) return null;
+  for (var i = 0; i < C.series.length; i++) if (C.series[i].sensor_id === C.fit.sid) return C.series[i];
+  return null;
+};
+
+/* Gorunen X araligi verinin sonuna dayaliysa, TAHMIN icin ileriye uzat */
+window.extendForFit = function (C) {
+  var u = C.u;
+  if (!u || !C.fit || C.fit.pts.length < 2 || !u.data[0] || !u.data[0].length) return;
+  var xs = u.data[0], end = xs[xs.length - 1], sc = u.scales.x;
+  if (sc.min == null || sc.max == null || sc.max < end - 1e-6) return;     /* kullanici gecmise zoom yapmis */
+  var want = end + (end - sc.min) * window.FIT_FUTURE;
+  if (sc.max >= want - 1e-6) return;
+  window.SUPPRESS++;
+  try { u.setScale('x', { min: sc.min, max: want }); C.fitExt = true; } catch (e) {}
+  window.SUPPRESS--;
+};
+
+window.unextendFit = function (C) {
+  var u = C.u;
+  if (!u || !C.fitExt) return;
+  C.fitExt = false;
+  if (C.live || !u.data[0] || !u.data[0].length) return;    /* canlida bir sonraki yenileme duzeltir */
+  var end = u.data[0][u.data[0].length - 1];
+  if (u.scales.x.max > end) {
+    window.SUPPRESS++;
+    try { u.setScale('x', { min: u.scales.x.min, max: end }); } catch (e) {}
+    window.SUPPRESS--;
+  }
+};
+
+window.fmtDur = function (sec) {
+  sec = Math.abs(sec);
+  if (sec < 90) return Math.round(sec) + ' sn';
+  if (sec < 5400) return (Math.round(sec / 6) / 10) + ' dk';
+  return (Math.round(sec / 360) / 10) + ' sa';
+};
+
+/* Grafigin sol ustundeki kucuk bilgi rozeti (sonuc + temizle dugmesi) */
+window.renderFitBadge = function (C) {
+  var host = document.getElementById('plot' + C.i);
+  if (!host) return;
+  var el = host.querySelector('.fitbadge');
+  var has = C.fit && C.fit.pts.length;
+  if (!C.fitMode && !has) { if (el) el.style.display = 'none'; return; }
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'fitbadge';
+    host.appendChild(el);
+  }
+  el.style.display = '';
+  var s = window.fitSeries(C), unit = s && s.unit ? ' ' + s.unit : '';
+  var nm = s ? ((s.name || '').trim() || s.sensor_id) : '';
+  var txt;
+  var n = has ? C.fit.pts.length : 0;
+  if (n === 0) txt = 'Egim: grafikte 2-4 veri noktasina tiklayin';
+  else if (n === 1) txt = nm + ': 1 nokta - en az 1 nokta daha secin';
+  else {
+    var m = window.fitModel(C.fit.pts);
+    if (n === 2) {
+      txt = nm + '  egim <b>' + (m.slope >= 0 ? '+' : '') + window.fmtNum(m.slope * 60) + unit + '/dk</b>' +
+            ' <span class="k">(' + window.fmtNum(m.slope) + unit + '/s)</span>';
+    } else {
+      txt = nm + '  egri: ' + n + ' nokta';
+    }
+    var tR = C.u && C.u.scales.x.max;
+    if (tR != null && tR > m.tmax + 1e-6) {
+      txt += '  <span class="k">tahmin +' + window.fmtDur(tR - m.tmax) + ':</span> <b>' +
+             window.fmtNum(m.f(tR)) + unit + '</b>';
+    }
+  }
+  if (C.fitMode && n < window.FIT_MAX && n >= 2) txt += '  <span class="k">(+nokta eklenebilir)</span>';
+  if (C.fitMsg) txt += '  <span class="warn">' + C.fitMsg + '</span>';
+  el.innerHTML = '<span class="ft">' + txt + '</span>' +
+    '<button class="xbtn" title="Egimi / egriyi kaldir">&#10005;</button>';
+  el.querySelector('.xbtn').onclick = function (ev) { ev.stopPropagation(); window.fitClear(C.i); };
+};
+
+window.fitSyncBtn = function (C) {
+  var b = document.getElementById('fit' + C.i);
+  if (b) b.classList.toggle('on', !!C.fitMode);
+  var host = document.getElementById('plot' + C.i);
+  if (host) host.classList.toggle('picking', !!C.fitMode);
+};
+
+window.fitSetMode = function (C, on) {
+  C.fitMode = !!on;
+  C.fitHover = null;
+  C.fitMsg = '';
+  window.fitSyncBtn(C);
+  window.renderFitBadge(C);
+  if (C.u) C.u.redraw();
+};
+
+window.fitToggle = function (i) {
+  var C = window.CHARTS[i];
+  if (C) window.fitSetMode(C, !C.fitMode);
+};
+
+window.fitClear = function (i) {
+  var C = window.CHARTS[i];
+  if (!C) return;
+  C.fit = null;
+  C.fitHover = null;
+  C.fitMsg = '';
+  window.unextendFit(C);
+  window.fitSetMode(C, false);
+};
+
+window.fitClick = function (C, ev) {
+  var lock = C.fit && C.fit.pts.length ? C.fit.sid : null;
+  var c = window.fitNearest(C, ev, lock);
+  C.fitMsg = '';
+  if (!c) {
+    C.fitMsg = lock ? 'ayni seriden bir noktaya tiklayin' : 'yakinda veri noktasi yok';
+    window.renderFitBadge(C);
+    return;
+  }
+  if (!C.fit) C.fit = { sid: c.sid, pts: [] };
+  var pts = C.fit.pts;
+  for (var i = 0; i < pts.length; i++) {
+    if (pts[i].t === c.t) {                         /* ayni noktaya tekrar tik -> kaldir */
+      pts.splice(i, 1);
+      if (!pts.length) { C.fit = null; window.unextendFit(C); }
+      window.renderFitBadge(C);
+      if (C.u) C.u.redraw();
+      return;
+    }
+  }
+  if (pts.length >= window.FIT_MAX) {
+    C.fitMsg = 'en fazla 4 nokta (bir noktaya tiklayip kaldirin ya da X)';
+    window.renderFitBadge(C);
+    return;
+  }
+  pts.push({ t: c.t, v: c.v });
+  pts.sort(function (a, b) { return a.t - b.t; });
+  window.extendForFit(C);
+  window.renderFitBadge(C);
+  if (C.u) C.u.redraw();
+};
+
+/* Grafik kutusuna bir kez baglanir (host kalicidir; grafik yeniden kurulsa da). Secim
+   modunda tiklama zoom/cift-tik sifirlama yerine nokta secer; mod kapaliyken hicbir
+   olaya dokunmaz. */
+window.bindFit = function (C) {
+  var host = document.getElementById('plot' + C.i);
+  if (!host || host._fitBound) return;
+  host._fitBound = true;
+  var onBadge = function (ev) { return ev.target && ev.target.closest && ev.target.closest('.fitbadge'); };
+  host.addEventListener('mousedown', function (ev) {
+    if (!C.fitMode || ev.button !== 0 || onBadge(ev)) return;
+    ev.stopPropagation(); ev.preventDefault();           /* surukle-zoom baslamasin */
+  }, true);
+  host.addEventListener('dblclick', function (ev) {
+    if (!C.fitMode || onBadge(ev)) return;
+    ev.stopPropagation(); ev.preventDefault();
+  }, true);
+  host.addEventListener('click', function (ev) {
+    if (!C.fitMode || onBadge(ev)) return;
+    ev.stopPropagation();
+    window.fitClick(C, ev);
+  }, true);
+  host.addEventListener('mousemove', function (ev) {
+    if (!C.fitMode || !C.u) return;
+    C.fitHover = window.fitNearest(C, ev, C.fit && C.fit.pts.length ? C.fit.sid : null);
+  }, true);
+  host.addEventListener('mouseleave', function () {
+    if (C.fitHover) { C.fitHover = null; if (C.u) C.u.redraw(); }
+  });
+};
+
+/* Cizim kancasi: egri + noktalar + gecici (hover) halka */
+window.drawFit = function (C, u) {
+  if (!u || !u.ctx || !u.bbox) return;
+  if (C.fit && !window.fitSeries(C)) { C.fit = null; C.fitExt = false; window.renderFitBadge(C); }
+  if (!C.fit && !(C.fitMode && C.fitHover)) return;
+  var ctx = u.ctx, bb = u.bbox, d = window.devicePixelRatio || 1;
+  var s = window.fitSeries(C), axis = s ? s.axis : 'y1', col = s ? window.colorFor(s.sensor_id) : '#fff';
+  ctx.save();
+  try {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.beginPath(); ctx.rect(bb.left, bb.top, bb.width, bb.height); ctx.clip();
+    var pts = C.fit ? C.fit.pts : [];
+    var m = window.fitModel(pts);
+    if (m) {
+      var xA = u.valToPos(m.tmin, 'x', true), xB = u.valToPos(m.tmax, 'x', true);
+      /* TAHMIN bolgesi: son noktanin sagi, cok hafif zemin + etiket */
+      if (xB < bb.left + bb.width) {
+        var fx = Math.max(bb.left, xB);
+        ctx.fillStyle = 'rgba(78,161,255,0.06)';
+        ctx.fillRect(fx, bb.top, bb.left + bb.width - fx, bb.height);
+        ctx.fillStyle = 'rgba(138,147,166,0.85)';
+        ctx.font = Math.round(10 * d) + 'px Consolas, monospace';
+        ctx.fillText('TAHMIN', fx + 5 * d, bb.top + bb.height - 6 * d);   /* altta: rozetle cakismasin */
+      }
+      /* egri: ~3 px aralikla ornekle; ekranin cok disina tasan parcayi kes */
+      var step = 3 * d, yLo = bb.top - bb.height, yHi = bb.top + 2 * bb.height;
+      var seg = function (from, to, dash, width, alpha) {
+        if (to <= from) return;
+        ctx.setLineDash(dash.map(function (v) { return v * d; }));
+        ctx.lineWidth = width * d;
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = '#e8eef9';
+        ctx.beginPath();
+        var pen = false;
+        for (var px = from; px <= to + 0.5; px += step) {
+          var cx = Math.min(px, to);
+          var y = m.f(u.posToVal((cx - bb.left) / d, 'x'));
+          var py = u.valToPos(y, axis, true);
+          if (!isFinite(py) || py < yLo || py > yHi) { pen = false; continue; }
+          if (pen) ctx.lineTo(cx, py); else { ctx.moveTo(cx, py); pen = true; }
+        }
+        ctx.stroke();
+      };
+      var L = bb.left, Rr = bb.left + bb.width;
+      seg(L, Math.min(xA, Rr), [3, 4], 1.2, 0.35);                          /* gecmis: soluk */
+      seg(Math.max(xA, L), Math.min(xB, Rr), [], 2, 0.9);                   /* secilen aralik */
+      seg(Math.max(xB, L), Rr, [7, 4], 2, 0.95);                            /* TAHMIN: belirgin */
+      ctx.globalAlpha = 1;
+      ctx.setLineDash([]);
+    }
+    /* secilen noktalar: numarali halkalar */
+    pts.forEach(function (q, k) {
+      var X = u.valToPos(q.t, 'x', true), Y = u.valToPos(q.v, axis, true);
+      ctx.beginPath(); ctx.arc(X, Y, 5 * d, 0, Math.PI * 2);
+      ctx.fillStyle = '#0d1017'; ctx.fill();
+      ctx.lineWidth = 2 * d; ctx.strokeStyle = col; ctx.stroke();
+      ctx.fillStyle = '#e8eef9';
+      ctx.font = 'bold ' + Math.round(10 * d) + 'px Consolas, monospace';
+      ctx.fillText(String(k + 1), X + 7 * d, Y - 6 * d);
+    });
+    /* secim modunda imlecin yapisacagi nokta */
+    var h = C.fitMode && C.fitHover;
+    if (h) {
+      var hs = null;
+      C.series.forEach(function (x) { if (x.sensor_id === h.sid) hs = x; });
+      var HX = u.valToPos(h.t, 'x', true), HY = u.valToPos(h.v, hs ? hs.axis : axis, true);
+      ctx.beginPath(); ctx.arc(HX, HY, 7 * d, 0, Math.PI * 2);
+      ctx.setLineDash([2 * d, 2 * d]);
+      ctx.lineWidth = 1.5 * d; ctx.strokeStyle = '#e8eef9'; ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  } catch (e) {}
   ctx.globalAlpha = 1;
   ctx.restore();
 };
@@ -3863,7 +4218,10 @@ window.buildLayout = function () {
         window.intervalGroupHtml(i) +
         window.yGroupHtml(i, 'y1') +
         window.yGroupHtml(i, 'y2') +
-        '<button class="btn sm ex" style="margin-left:auto" onclick="window.exportCsv(' + i + ')" ' +
+        '<button class="btn sm fitb" id="fit' + i + '" style="margin-left:auto" onclick="window.fitToggle(' + i + ')" ' +
+          'title="Egim / egilim: grafikte 2-4 veri noktasina tiklayin. 2 nokta: egim + dogru, ' +
+          '3-4 nokta: egri. Ileriye tahmin gosterilir. Esc: secimi bitir, X: kaldir">&#8599; Egim</button>' +
+        '<button class="btn sm ex" onclick="window.exportCsv(' + i + ')" ' +
           'title="Gorunen araligi CSV olarak indir (Excel uyumlu)">CSV</button>' +
         '<button class="btn sm ex" onclick="window.exportPng(' + i + ')" ' +
           'title="Bu grafigi PNG resim olarak indir">PNG</button>' +
@@ -4098,7 +4456,7 @@ window.buildChart = function (C) {
     series: series,
     plugins: [window.wheelPlugin(C)],
     hooks: {
-      draw: [function (u) { window.drawLimits(C, u); }],
+      draw: [function (u) { window.drawLimits(C, u); window.drawFit(C, u); }],
       setCursor: [function (u) { window.updateInfo(C, u); }],
       setScale: [function (u, key) {
         if (key === 'y1' || key === 'y2') window.syncYInputs(C);
@@ -4129,6 +4487,9 @@ window.buildChart = function (C) {
   });
   C.ro.observe(host);
   window.syncYInputs(C);
+  window.bindFit(C);
+  window.fitSyncBtn(C);
+  window.renderFitBadge(C);       /* host.innerHTML temizlendi: rozet yeniden kurulsun */
 };
 
 window.emptyData = function (C) {
@@ -4452,6 +4813,7 @@ window.fetchChart = function (C, resetScales) {
     window.SUPPRESS++;
     try { C.u.setData(data, resetScales !== false); } catch (e) { window.showError('setData: ' + e.message); }
     window.SUPPRESS--;
+    if (C.fit) { window.extendForFit(C); window.renderFitBadge(C); }   /* TAHMIN alani korunsun */
 
     /* AUTO: yeni veri elle girilen limiti astiysa ekseni genislet */
     if (window.autoExpand(C)) window.applyY(C);
@@ -4905,6 +5267,10 @@ window.boot = function () {
   window.loadColors();
   window.initGlobalPan();
   window.initPoolReorder();
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    window.CHARTS.forEach(function (C) { if (C && C.fitMode) window.fitSetMode(C, false); });
+  });
   window.initMaterials();
   document.addEventListener('keydown', function (e) {
     if (e.ctrlKey && e.shiftKey && (e.key === 'M' || e.key === 'm')) {
