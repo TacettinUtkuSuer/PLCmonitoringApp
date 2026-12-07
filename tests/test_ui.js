@@ -116,7 +116,7 @@ async function force(page, values) {
   console.log('\n=== 4) Havuz kartinda alarm min/max kutulari ===');
   await page.waitForSelector('#poolList .scard', { timeout: 4000 });
   chk('her kartta ALARM satiri var',
-    await page.evaluate(() => document.querySelectorAll('#poolList .scard .lrow').length === 3));
+    await page.evaluate(() => document.querySelectorAll('#poolList .scard .lrow:not(.wrow)').length === 3));
   chk('min kutusu deger gosteriyor',
     await page.evaluate(() => document.querySelector('.scard[data-sid="MOCK_PRESSURE_P1"] .lo').value) === '0');
   chk('max kutusu deger gosteriyor',

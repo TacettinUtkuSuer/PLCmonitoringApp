@@ -4,6 +4,8 @@
    ========================================================================================== */
 const { chromium } = require('playwright');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+/* karti BASLIGINDAN tut: ortasi esik kutusuna denk gelebilir (kutuda surukleme kapali) */
+const GRIP = { x: 60, y: 10 };
 
 const PASS = [], FAIL = [];
 function chk(name, cond, extra) {
@@ -42,7 +44,7 @@ function chk(name, cond, extra) {
 
   console.log('\n=== Surukle-birak ile siralama ===');
   await p.locator('[data-sid="MOCK_C3"]').dragTo(p.locator('[data-sid="MOCK_A1"]'),
-    { targetPosition: { x: 20, y: 3 } });                      /* A1'in UST yarisina */
+    { sourcePosition: GRIP, targetPosition: { x: 20, y: 3 } });                      /* A1'in UST yarisina */
   await sleep(500);
   chk('ekranda C3 en uste tasindi',
       JSON.stringify(await domIds()) === JSON.stringify(['MOCK_C3', 'MOCK_A1', 'MOCK_B2']), await domIds());
@@ -51,13 +53,13 @@ function chk(name, cond, extra) {
 
   const box = await p.locator('[data-sid="MOCK_B2"]').boundingBox();
   await p.locator('[data-sid="MOCK_C3"]').dragTo(p.locator('[data-sid="MOCK_B2"]'),
-    { targetPosition: { x: 20, y: box.height - 3 } });         /* B2'nin ALT yarisina */
+    { sourcePosition: GRIP, targetPosition: { x: 20, y: box.height - 3 } });         /* B2'nin ALT yarisina */
   await sleep(500);
   chk('alt yariya birakinca ARKASINA gecti',
       JSON.stringify(await srvIds()) === JSON.stringify(['MOCK_A1', 'MOCK_B2', 'MOCK_C3']), await srvIds());
 
   console.log('\n=== Kart grafige surukleme hala calisiyor ===');
-  await p.locator('[data-sid="MOCK_B2"]').dragTo(p.locator('#plot0'));
+  await p.locator('[data-sid="MOCK_B2"]').dragTo(p.locator('#plot0'), { sourcePosition: GRIP });
   await sleep(400);
   chk('grafige birakinca seri eklendi',
       (await p.evaluate(() => window.CHARTS[0].series.map(s => s.sensor_id))).indexOf('MOCK_B2') >= 0);
@@ -128,7 +130,7 @@ function chk(name, cond, extra) {
   });
   await sleep(300);
   await p.locator('[data-sid="MOCK_P3"]').dragTo(p.locator('[data-sid="MOCK_P1"]'),
-    { targetPosition: { x: 20, y: 3 } });
+    { sourcePosition: GRIP, targetPosition: { x: 20, y: 3 } });
   await sleep(300);
   chk('preset kartlari da siralanabiliyor',
       JSON.stringify(await domIds()) === JSON.stringify(['MOCK_P3', 'MOCK_P1', 'MOCK_P2']), await domIds());
