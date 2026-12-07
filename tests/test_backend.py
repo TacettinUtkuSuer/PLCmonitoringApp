@@ -376,6 +376,26 @@ except main.HTTPException as e:
 run(main.api_material_delete("SU"))
 chk('silindi', main.load_materials() == {})
 
+print('\n=== 8d) Iki kademe: UYARI (wmin/wmax) + ALARM (min/max) ===')
+reset()
+r = run(main.api_webhook_get(influx_name="K1", min="0", max="100", wmin="10", wmax="90"))
+chk('webhook uyari esiklerini yazar', r.content["wmin"] == 10.0 and r.content["wmax"] == 90.0, r.content)
+chk('alarm esikleri ayri kalir', r.content["min"] == 0.0 and r.content["max"] == 100.0)
+r = run(main.api_set_limits("K1", wmax="85"))
+chk('limits: yalnizca uyari ust esigi degisti', r.content["wmax"] == 85.0 and r.content["wmin"] == 10.0
+    and r.content["max"] == 100.0, r.content)
+r = run(main.api_set_limits("K1", wmin=""))
+chk('limits: bos deger uyari esigini kaldirir', r.content["wmin"] is None and r.content["wmax"] == 85.0, r.content)
+r = run(main.api_set_limits("K1", max="120"))
+chk('alarm esigi degisince uyari esigi korunur', r.content["wmax"] == 85.0 and r.content["max"] == 120.0)
+run(main.api_webhook_get(influx_name="K2"))
+rec = next(x for x in main.state["pool_sensors"] if x["sensor_id"] == "K2")
+chk('esiksiz kayitta uyari alanlari None', rec["wmin"] is None and rec["wmax"] is None, rec)
+payload = main.BulkSensorsIn(sensors=[main.SensorIn(influx_name="B9", min=1, max=9, wmin=2, wmax=8)], replace=True)
+run(main.api_bulk_sensors(payload))
+rec = main.state["pool_sensors"][0]
+chk('bulk (preset) uyari esiklerini tasir', rec["wmin"] == 2.0 and rec["wmax"] == 8.0, rec)
+
 print('\n=== 9) Rota kaydi ===')
 paths = {(m, p) for m, p, _ in main.app.routes}
 for m, p in [('GET', '/api/webhook/sensor'), ('POST', '/api/webhook/sensor'),

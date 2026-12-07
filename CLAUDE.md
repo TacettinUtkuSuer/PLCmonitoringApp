@@ -62,6 +62,18 @@ Formülde havuzda kartı **olmayan** bir ad (ör. `=P1 - P9`) hata değildir: In
 `ma` penceresi **örnek sayısıdır**: grafikte 1 örnek = 1 GROUP BY kovası, alarmda 1 örnek = 1 yoklama (`refresh_ms`). Pencere dolana kadar boş; penceredeki boşluklar atlanır; iç içe kullanılabilir.
 Low-pass filtre fonksiyonu yok; yumuşatma için `ma()` kullanılıyor.
 
+## Alarm: iki kademe (UYARI + ALARM)
+
+- Sensör başına iki eşik çifti: **ALARM** `amin`/`amax` (kırmızı, sert kare dalga siren her 1 sn, `beep`) ve **UYARI** `wmin`/`wmax` (sarı, yumuşak sinüs "ding-dong" her 3 sn, `chime`, alarm sesinin yarısı). Kartta iki satır: ALARM (`.lo/.hi`) ve UYARI (`.wlo/.whi`, `.lrow.wrow`).
+- `levelOf(sid, v)`: 2 = alarm eşiği dışında, 1 = uyarı eşiği dışında, 0 = normal; **ALARM önceliklidir**. `isOut` = seviye 2 (geriye uyum). Her kademenin kendi tutma sayacı var (`ALARM_TO`, `WARN_TO`, 3 sn). `ALARM` = kırmızılar, `WARN` = yalnız sarılar; `syncBeep` sesi seçer (`ALMODE`). Alarm tutması bitince değer hâlâ uyarı bölgesindeyse sarıya düşer.
+- Grafikte ALARM eşiği kırmızı uzun kesikli, UYARI eşiği sarı kısa kesikli çizgi.
+- API: `/api/sensors/{id}/limits?min=&max=&wmin=&wmax=`, webhook ve bulk'ta `wmin`/`wmax`; preset `wmin`/`wmax` taşır.
+
+## Soğutucu: `r1233zde_satTemp(P)`
+
+- `P` [bar, **mutlak**] → doyma sıcaklığı [°C]. Gösterge basıncı için `r1233zde_satTemp(P1 + 1.01325)`. R1233zd(E) saf akışkan: doymuş sıvı = doymuş buhar sıcaklığı, tek fonksiyon.
+- CoolProp'tan üretilmiş 400 noktalık tablo `main.py` içinde gömülü (`@@R1233ZDE_TABLE_BEGIN@@`); çalışma anında CoolProp **gerekmez**. Yenilemek: `pip install CoolProp && python tools/gen_r1233zde.py`. Ara değer: 1/T ile ln P doğrusal; CoolProp'a göre en kötü hata ~0,002 K. Aralık 0,01 bar – kritik basınç (35,83 bar); dışında sonuç boş.
+
 ## Malzeme tabloları (`materials.json`, veri klasöründe; tüm PC'ler ortak)
 
 - Üst çubuk "Malzemeler" penceresi: CSV dosyası seç ya da yapıştır → sunucu doğrular (`parse_material_csv`) → kaydet. Değişiklik WS `{"type":"materials"}` ile tüm ekranlara gider.
@@ -75,8 +87,8 @@ Low-pass filtre fonksiyonu yok; yumuşatma için `ma()` kullanılıyor.
 Ortamda FastAPI olmadığında çalışsın diye shim'ler kullanıldı:
 - `serve_test.py`: fastapi/pydantic/httpx/uvicorn için asgari shim kurar, **gerçek** `main.py`'yi stdlib http.server ile 8989'da servis eder. `python tests/serve_test.py [port]`
 - `stub.py`: arayüzü test etmek için sahte (eski) sunucu; `serve_test.py` tercih edin.
-- Python birim testleri: `python tests/test_backend.py` (84 test), `python tests/test_source.py` (47 test). Son durum: hepsi geçiyor.
-- Tarayıcı testleri (Node + Playwright, sunucu 8989'da açık olmalı): `test_ui.js`, `test_fx.js` (126), `test_ma.js` (34), `test_alarm_regress.js` (25), `test_pool_order.js` (20, sıralama / yeni kart üstte / havuz dışı sensör / preset sırası), `test_materials.js` (31; WebSocket kontrolü olduğu için **gerçek** `python main.py` ile çalıştırın, shim WS desteklemez), `test.js`. Bilinen: `test_ui.js` alarm zamanlaması bölümünde ve `test.js` 7. bölümde önceden beri kalan (zamanlamaya bağlı) hatalar var. `shot*.js` ekran görüntüsü alır → `tests/out/`.
+- Python birim testleri: `python tests/test_backend.py` (91 test), `python tests/test_source.py` (47 test). Son durum: hepsi geçiyor.
+- Tarayıcı testleri (Node + Playwright, sunucu 8989'da açık olmalı): `test_ui.js`, `test_fx.js` (126), `test_ma.js` (34), `test_alarm_regress.js` (25), `test_pool_order.js` (20, sıralama / yeni kart üstte / havuz dışı sensör / preset sırası), `test_alarm2.js` (39; iki kademe + `r1233zde_satTemp`), `test_materials.js` (31; WebSocket kontrolü olduğu için **gerçek** `python main.py` ile çalıştırın, shim WS desteklemez), `test.js`. Bilinen: `test_ui.js` alarm bölümü değerleri `/api/test/force` ile zorlar; bu uç yalnızca `stub.py`'de var, `serve_test.py` ile o bölüm rastgele MOCK dalgalarıyla koşar ve sonuç her çalıştırmada değişir (deterministik karşılıkları: `test_alarm_regress.js`, `test_alarm2.js`). `test.js` 7. bölümde önceden beri kalan hata var. `shot*.js` ekran görüntüsü alır → `tests/out/`.
 - `demo_queries.py`: P1/T3/N5 için üretilen InfluxQL sorgularını yazdırır (InfluxDB'ye bağlanmaz).
 
 Gerçek FastAPI kuruluysa doğrudan `python main.py` ile de test edilebilir.

@@ -664,8 +664,11 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
 .lrow input{flex:1;min-width:0;width:100%;padding:2px 4px;font-size:10px;background:#0f131c;
   border:1px solid var(--line);color:var(--txt);border-radius:3px;text-align:right}
 .lrow input::-webkit-outer-spin-button,.lrow input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
-.lrow input.set{border-color:var(--warn);color:#fff}
-.lrow .lo.set{border-color:var(--accent)}
+.lrow input.set{border-color:var(--bad);color:#fff}
+.lrow b.al{color:var(--bad)}
+.lrow b.wr{color:var(--warn)}
+.lrow.wrow{border-top:none;margin-top:3px;padding-top:0}
+.lrow.wrow input.set{border-color:var(--warn)}
 
 /* ---------- ARAYUZDEN OLUSTURULAN KART (ad + formul satiri) ---------- */
 .scard.man{border-left-style:solid}
@@ -702,9 +705,17 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
 .scard.alarm{animation:alarmCard 1s steps(1,end) infinite}
 .card.alarm{animation:alarmFrame 1s steps(1,end) infinite}
 .scard.alarm .nm{color:#fff}
+/* UYARI (ikinci kademe): sari, daha yavas ve yumusak */
+@keyframes warnCard{0%,100%{background:var(--panel2);border-color:var(--line)}
+  50%{background:#3d3012;border-color:var(--warn)}}
+@keyframes warnFrame{0%,100%{border-color:var(--line);box-shadow:none}
+  50%{border-color:var(--warn);box-shadow:0 0 0 2px rgba(255,180,84,.45) inset}}
+.scard.warn{animation:warnCard 2s steps(1,end) infinite}
+.card.warn{animation:warnFrame 2s steps(1,end) infinite}
 #albar{display:none;align-items:center;gap:6px;font-size:11px;font-weight:700;color:var(--bad);
   background:#3a1119;border:1px solid var(--bad);border-radius:4px;padding:3px 8px;white-space:nowrap}
 #albar.on{display:flex}
+#albar.warn{color:var(--warn);background:#3a2b12;border-color:var(--warn)}
 .btn.mute.on{background:#3a2b12;border-color:var(--warn);color:var(--warn)}
 
 /* ---------- PNG DISA AKTARIM: form ogelerinin yerini alan kutucuklar ---------- */
@@ -1666,13 +1677,22 @@ window.srcTagHtml = function (s) {
 };
 
 /* ALARM satirinin ortak HTML'i */
+/* Iki kademe: UYARI (sari, yumusak ses) ve ALARM (kirmizi, sert siren).
+   Kutu sinifi -> esik anahtari:  wlo/whi = wmin/wmax (uyari), lo/hi = min/max (alarm) */
+window.LIMBOX = [['wlo', 'wmin'], ['whi', 'wmax'], ['lo', 'min'], ['hi', 'max']];
 window.limRowHtml = function (lim) {
-  return '<span class="lrow"><b>ALARM</b>' +
-    '<input class="lo' + (lim.min != null ? ' set' : '') + '" type="number" step="any" placeholder="min" ' +
-      'title="Alarm alt esigi (bos = kapali)" value="' + (lim.min != null ? lim.min : '') + '">' +
-    '<input class="hi' + (lim.max != null ? ' set' : '') + '" type="number" step="any" placeholder="max" ' +
-      'title="Alarm ust esigi (bos = kapali)" value="' + (lim.max != null ? lim.max : '') + '">' +
-  '</span>';
+  var box = function (cls, v, ph, tip) {
+    return '<input class="' + cls + (v != null ? ' set' : '') + '" type="number" step="any" placeholder="' + ph +
+           '" title="' + tip + ' (bos = kapali)" value="' + (v != null ? v : '') + '">';
+  };
+  return '<span class="lrow"><b class="al">ALARM</b>' +
+      box('lo', lim.min, 'min', 'ALARM alt esigi: altina inince kirmizi + siren') +
+      box('hi', lim.max, 'max', 'ALARM ust esigi: ustune cikinca kirmizi + siren') +
+    '</span>' +
+    '<span class="lrow wrow"><b class="wr">UYARI</b>' +
+      box('wlo', lim.wmin, 'min', 'UYARI alt esigi: altina inince sari + yumusak ses') +
+      box('whi', lim.wmax, 'max', 'UYARI ust esigi: ustune cikinca sari + yumusak ses') +
+    '</span>';
 };
 
 /* Tek bir sensor kartini uretir.
@@ -1731,10 +1751,10 @@ window.makeSensorCard = function (s, isPreset) {
   });
 
   /* --- Esik kutulari --------------------------------------------------------- */
-  ['lo', 'hi'].forEach(function (cls) {
-    var inp = card.querySelector('.' + cls);
+  window.LIMBOX.forEach(function (pair) {
+    var inp = card.querySelector('.' + pair[0]);
     if (!inp) return;
-    var side = (cls === 'lo') ? 'min' : 'max';
+    var side = pair[1];
     window.noDrag(card, inp);
     inp.addEventListener('change', function () { window.setLimit(sid, side, this.value); });
   });
@@ -1877,6 +1897,8 @@ window.pushSensor = function (id, name, unit, exprText, lim) {
           '&manual=1';
   if (lim && lim.min != null) p += '&min=' + encodeURIComponent(lim.min);
   if (lim && lim.max != null) p += '&max=' + encodeURIComponent(lim.max);
+  if (lim && lim.wmin != null) p += '&wmin=' + encodeURIComponent(lim.wmin);
+  if (lim && lim.wmax != null) p += '&wmax=' + encodeURIComponent(lim.wmax);
   return fetch('/api/webhook/sensor?' + p).then(function (r) {
     if (!r.ok) {
       return r.json().catch(function () { return {}; }).then(function (e) {
@@ -2229,11 +2251,12 @@ window.syncLimitInputs = function () {
       var sid = card.getAttribute('data-sid');
       if (!sid) return;                                     /* taslak kart */
       var lim = window.limitsOf(sid);
-      [['lo', lim.min], ['hi', lim.max]].forEach(function (pair) {
+      window.LIMBOX.forEach(function (pair) {
         var el = card.querySelector('.' + pair[0]);
+        var v = lim[pair[1]];
         if (!el || document.activeElement === el) return;   /* yazarken ustune yazma */
-        el.value = (pair[1] == null) ? '' : pair[1];
-        el.classList.toggle('set', pair[1] != null);
+        el.value = (v == null) ? '' : v;
+        el.classList.toggle('set', v != null);
       });
       if (card.querySelector('.fxv')) window.paintFxRow(card, sid);
     })(cards[i]);
@@ -2434,6 +2457,8 @@ window.setPresetPool = function (items) {
       unit: it.unit || '',
       amin: num(it.min !== undefined ? it.min : it.amin),
       amax: num(it.max !== undefined ? it.max : it.amax),
+      wmin: num(it.wmin),
+      wmax: num(it.wmax),
       expr: ex || null,
       manual: !!(it.manual || ex),
       src: 'preset'
@@ -2602,6 +2627,41 @@ window.FXFUN["if"] = [3, 3, null];          /* tembel: govdesi fxRun icinde */
 window.FXFUN.coalesce = [1, -1, null];      /* tembel: ilk BOS OLMAYAN degeri verir */
 window.FXFUN.ma = [2, 2, null];             /* GECMISE BAKAN: govdesi fxRun icinde */
 window.FXMA_MAX = 5000;                     /* ma() icin en buyuk pencere */
+
+/* --- SOGUTUCU DOYMA SICAKLIGI:  r1233zde_satTemp(P) --------------------------------
+   P = basinc [bar, MUTLAK]  ->  doyma sicakligi [degC].  Gosterge (barg) basinci icin
+   atmosferi ekleyin: r1233zde_satTemp(P1 + 1.01325).
+   R1233zd(E) saf akiskandir: ayni basincta doymus sivi ve doymus buhar sicakligi
+   AYNIDIR, tek fonksiyon yeterlidir.  Kizginlik = T_emme - satTemp(P_emme),
+   asiri sogutma = satTemp(P_cikis) - T_sivi.
+   Tablo CoolProp'tan uretilip asagiya gomuludur (cevrimdisi; yenilemek icin
+   tools/gen_r1233zde.py). Ara deger: 1/T ile ln(P) arasinda dogrusal.
+   Tablo araligi disinda (0.01 bar alti, kritik basinc ~35.83 bar ustu) sonuc BOS. */
+/* @@R1233ZDE_TABLE_BEGIN@@ -- tools/gen_r1233zde.py uretti, elle duzenlemeyin.
+   CoolProp 8.1.0, R1233zd(E), 400 nokta, P [bar mutlak] -> Tsat [K] */
+window.R1233ZDE_SAT = {
+  P: [0.01,0.010207228,0.01041875,0.010634656,0.010855035,0.011079982,0.01130959,0.011543956,0.011783179,0.01202736,0.0122766,0.012531005,0.012790683,0.013055741,0.013326293,0.013602451,0.013884331,0.014172053,0.014465738,0.014765508,0.015071491,0.015383814,0.01570261,0.016028011,0.016360157,0.016699185,0.017045238,0.017398463,0.017759008,0.018127024,0.018502666,0.018886093,0.019277466,0.019676949,0.02008471,0.020500921,0.020925757,0.021359397,0.021802023,0.022253822,0.022714983,0.023185701,0.023666174,0.024156603,0.024657195,0.025168161,0.025689715,0.026222078,0.026765472,0.027320127,0.027886276,0.028464158,0.029054015,0.029656095,0.030270652,0.030897944,0.031538236,0.032191796,0.032858899,0.033539827,0.034234866,0.034944308,0.035668452,0.036407601,0.037162068,0.03793217,0.03871823,0.03952058,0.040339557,0.041175505,0.042028776,0.042899729,0.043788731,0.044696156,0.045622385,0.046567808,0.047532823,0.048517835,0.04952326,0.05054952,0.051597047,0.052666282,0.053757674,0.054871683,0.056008777,0.057169435,0.058354145,0.059563405,0.060797725,0.062057624,0.063343631,0.064656287,0.065996146,0.06736377,0.068759735,0.070184628,0.07163905,0.07312361,0.074638935,0.076185662,0.077764442,0.079375938,0.081020828,0.082699806,0.084413576,0.086162861,0.087948396,0.089770932,0.091631236,0.09353009,0.095468294,0.097446664,0.09946603,0.10152724,0.10363117,0.1057787,0.10797073,0.11020818,0.112492,0.11482315,0.11720261,0.11963137,0.12211047,0.12464094,0.12722384,0.12986028,0.13255134,0.13529818,0.13810193,0.14096379,0.14388495,0.14686665,0.14991014,0.15301669,0.15618762,0.15942427,0.16272798,0.16610016,0.16954222,0.17305561,0.1766418,0.18030231,0.18403868,0.18785247,0.1917453,0.1957188,0.19977463,0.20391452,0.2081402,0.21245344,0.21685607,0.22134993,0.22593692,0.23061896,0.23539803,0.24027614,0.24525533,0.2503377,0.2555254,0.2608206,0.26622553,0.27174246,0.27737372,0.28312168,0.28898875,0.2949774,0.30109016,0.30732958,0.31369831,0.32019901,0.32683443,0.33360735,0.34052062,0.34757716,0.35477993,0.36213196,0.36963634,0.37729624,0.38511487,0.39309552,0.40124155,0.4095564,0.41804355,0.42670658,0.43554913,0.44457492,0.45378775,0.4631915,0.47279012,0.48258765,0.49258821,0.50279601,0.51321534,0.5238506,0.53470624,0.54578684,0.55709707,0.56864167,0.58042551,0.59245355,0.60473084,0.61726255,0.63005395,0.64311042,0.65643746,0.67004068,0.68392579,0.69809864,0.71256519,0.72733152,0.74240386,0.75778854,0.77349203,0.78952094,0.80588202,0.82258214,0.83962833,0.85702777,0.87478778,0.89291582,0.91141952,0.93030668,0.94958522,0.96926328,0.98934911,1.0098512,1.0307781,1.0521387,1.073942,1.096197,1.1189133,1.1421003,1.1657678,1.1899258,1.2145843,1.2397539,1.2654451,1.2916686,1.3184356,1.3457572,1.3736451,1.4021108,1.4311665,1.4608243,1.4910966,1.5219963,1.5535363,1.5857299,1.6185906,1.6521323,1.6863691,1.7213154,1.7569859,1.7933955,1.8305597,1.868494,1.9072144,1.9467372,1.987079,2.0282568,2.0702879,2.1131901,2.1569813,2.2016799,2.2473049,2.2938753,2.3414108,2.3899313,2.4394574,2.4900097,2.5416097,2.5942789,2.6480396,2.7029144,2.7589263,2.8160989,2.8744564,2.9340231,2.9948242,3.0568854,3.1202325,3.1848925,3.2508923,3.3182599,3.3870235,3.457212,3.5288551,3.6019828,3.6766259,3.7528159,3.8305847,3.9099651,3.9909905,4.0736949,4.1581132,4.2442809,4.3322342,4.4220102,4.5136466,4.6071819,4.7026556,4.8001077,4.8995793,5.0011123,5.1047493,5.2105339,5.3185107,5.4287251,5.5412234,5.656053,5.7732622,5.8929002,6.0150176,6.1396655,6.2668965,6.3967641,6.5293228,6.6646286,6.8027383,6.94371,7.087603,7.2344779,7.3843965,7.5374218,7.6936181,7.8530514,8.0157885,8.181898,8.3514497,8.524515,8.7011667,8.8814792,9.0655282,9.2533912,9.4451473,9.640877,9.8406629,10.044589,10.252741,10.465206,10.682074,10.903437,11.129386,11.360018,11.595429,11.835719,12.080988,12.33134,12.58688,12.847715,13.113955,13.385713,13.663102,13.94624,14.235245,14.530239,14.831346,15.138693,15.452409,15.772626,16.099478,16.433105,16.773644,17.121241,17.476041,17.838193,18.20785,18.585168,18.970304,19.363422,19.764686,20.174265,20.592332,21.019063,21.454636,21.899236,22.353049,22.816267,23.289084,23.771698,24.264314,24.767138,25.280383,25.804263,26.338999,26.884816,27.441945,28.010618,28.591076,29.183563,29.788328,30.405625,31.035714,31.678861,32.335335,33.005414,33.689378,34.387516,35.100121,35.827493],
+  T: [209.016620,209.263466,209.511012,209.759260,210.008215,210.257878,210.508253,210.759344,211.011153,211.263685,211.516942,211.770928,212.025646,212.281100,212.537292,212.794227,213.051909,213.310339,213.569522,213.829462,214.090162,214.351626,214.613856,214.876858,215.140633,215.405187,215.670523,215.936644,216.203555,216.471258,216.739759,217.009060,217.279165,217.550079,217.821804,218.094346,218.367708,218.641894,218.916908,219.192754,219.469436,219.746959,220.025325,220.304539,220.584606,220.865530,221.147315,221.429964,221.713483,221.997875,222.283145,222.569298,222.856337,223.144267,223.433092,223.722818,224.013447,224.304986,224.597438,224.890807,225.185100,225.480319,225.776471,226.073559,226.371588,226.670563,226.970489,227.271371,227.573213,227.876021,228.179799,228.484552,228.790286,229.097004,229.404713,229.713418,230.023123,230.333834,230.645555,230.958293,231.272052,231.586838,231.902655,232.219511,232.537408,232.856355,233.176354,233.497414,233.819537,234.142732,234.467002,234.792354,235.118793,235.446326,235.774957,236.104694,236.435541,236.767504,237.100590,237.434805,237.770154,238.106643,238.444280,238.783069,239.123018,239.464132,239.806418,240.149881,240.494529,240.840368,241.187404,241.535644,241.885095,242.235762,242.587653,242.940774,243.295133,243.650735,244.007589,244.365699,244.725075,245.085722,245.447648,245.810859,246.175363,246.541168,246.908280,247.276706,247.646454,248.017532,248.389947,248.763706,249.138817,249.515287,249.893125,250.272338,250.652933,251.034919,251.418304,251.803095,252.189300,252.576928,252.965986,253.356484,253.748428,254.141828,254.536692,254.933027,255.330844,255.730150,256.130953,256.533263,256.937089,257.342438,257.749321,258.157745,258.567720,258.979255,259.392359,259.807042,260.223312,260.641178,261.060651,261.481740,261.904454,262.328803,262.754797,263.182444,263.611756,264.042742,264.475412,264.909776,265.345845,265.783627,266.223134,266.664376,267.107364,267.552107,267.998617,268.446904,268.896979,269.348852,269.802535,270.258039,270.715374,271.174552,271.635583,272.098480,272.563253,273.029915,273.498476,273.968948,274.441343,274.915673,275.391950,275.870186,276.350392,276.832581,277.316765,277.802956,278.291168,278.781412,279.273701,279.768048,280.264466,280.762967,281.263564,281.766271,282.271101,282.778067,283.287183,283.798462,284.311917,284.827562,285.345411,285.865479,286.387778,286.912323,287.439129,287.968209,288.499577,289.033250,289.569240,290.107563,290.648234,291.191267,291.736678,292.284482,292.834694,293.387329,293.942404,294.499932,295.059931,295.622417,296.187404,296.754909,297.324949,297.897539,298.472696,299.050437,299.630778,300.213736,300.799328,301.387570,301.978481,302.572077,303.168376,303.767394,304.369151,304.973663,305.580948,306.191025,306.803911,307.419625,308.038184,308.659609,309.283916,309.911126,310.541256,311.174326,311.810355,312.449362,313.091367,313.736389,314.384448,315.035563,315.689755,316.347043,317.007447,317.670989,318.337688,319.007565,319.680641,320.356936,321.036471,321.719268,322.405348,323.094731,323.787440,324.483496,325.182921,325.885737,326.591965,327.301628,328.014749,328.731348,329.451449,330.175075,330.902248,331.632991,332.367328,333.105280,333.846872,334.592126,335.341067,336.093717,336.850101,337.610242,338.374165,339.141892,339.913449,340.688859,341.468147,342.251337,343.038454,343.829522,344.624567,345.423612,346.226683,347.033804,347.845001,348.660299,349.479723,350.303297,351.131048,351.963001,352.799181,353.639613,354.484323,355.333337,356.186679,357.044376,357.906452,358.772934,359.643846,360.519215,361.399066,362.283424,363.172314,364.065762,364.963793,365.866433,366.773706,367.685636,368.602250,369.523572,370.449626,371.380437,372.316028,373.256424,374.201649,375.151726,376.106678,377.066528,378.031299,379.001013,379.975692,380.955357,381.940030,382.929732,383.924482,384.924299,385.929204,386.939214,387.954347,388.974621,390.000051,391.030653,392.066441,393.107429,394.153631,395.205057,396.261717,397.323622,398.390779,399.463194,400.540872,401.623818,402.712031,403.805513,404.904260,406.008268,407.117529,408.232036,409.351774,410.476728,411.606879,412.742205,413.882678,415.028267,416.178935,417.334639,418.495331,419.660954,420.831444,422.006726,423.186714,424.371310,425.560400,426.753850,427.951504,429.153176,430.358641,431.567624,432.779778,433.994649,435.211615,436.429741,437.647398,438.859941]
+};
+/* @@R1233ZDE_TABLE_END@@ */
+window.satTempFn = function (tab) {
+  var lnP = tab.P.map(Math.log), inv = tab.T.map(function (t) { return 1 / t; });
+  var n = lnP.length;
+  return function (a) {
+    var p = a[0];
+    if (p == null || !(p > 0)) return null;
+    var x = Math.log(p);
+    if (x < lnP[0] || x > lnP[n - 1]) return null;
+    var lo = 0, hi = n - 1, mid;
+    while (hi - lo > 1) {
+      mid = (lo + hi) >> 1;
+      if (lnP[mid] <= x) lo = mid; else hi = mid;
+    }
+    var f = (x - lnP[lo]) / (lnP[hi] - lnP[lo]);
+    return 1 / (inv[lo] + (inv[hi] - inv[lo]) * f) - 273.15;
+  };
+};
+window.FXFUN.r1233zde_sattemp = [1, 1, window.satTempFn(window.R1233ZDE_SAT)];
 
 /* --- 1) Sozcuk cozumleyici -------------------------------------------------------- */
 window.fxLex = function (src) {
@@ -3094,39 +3154,46 @@ window.fxStatus = function (sid) {
    * Izleme grafiklerden BAGIMSIZDIR: /api/last ile esigi olan her sensor duzenli
      yoklanir, boylece grafikte olmayan veya PAUSE edilmis sensorler de korunur.
    ====================================================================================== */
-window.ALARM     = {};    /* sensor_id -> true  (su an ALARM gosteriliyor) */
+window.ALARM     = {};    /* sensor_id -> true  (su an ALARM gosteriliyor -- kirmizi) */
+window.WARN      = {};    /* sensor_id -> true  (su an yalnizca UYARI -- sari; ALARM'dakiler burada yok) */
 window.ALARM_TO  = {};    /* sensor_id -> alarmin en erken susabilecegi an (ms)   */
+window.WARN_TO   = {};    /* sensor_id -> uyarinin en erken susabilecegi an (ms)  */
 window.LASTVAL   = {};    /* sensor_id -> son okunan deger */
 window.MUTED     = false;
 window.ACTX      = null;
 window.ALTIMER   = null;
+window.ALMODE    = '';    /* calan ses: '' | 'alarm' | 'warn' */
 window.ALSIG     = '';    /* ekrana uygulanmis alarm kumesi -- gereksiz DOM dokunusunu onler */
-window.ALARM_HOLD_MS = 3000;   /* esik asildiginda alarm EN AZ bu kadar surer */
+window.ALARM_HOLD_MS = 3000;   /* esik asildiginda alarm/uyari EN AZ bu kadar surer */
 window.ALARM_VOL     = 0.55;   /* 0..1  (Ayarlar penceresinden degistirilebilir) */
 
-/* Bir sensorun gecerli esikleri (webhook kaydi veya preset kaydi fark etmez) */
+/* Bir sensorun gecerli esikleri (webhook kaydi veya preset kaydi fark etmez).
+   min/max = ALARM, wmin/wmax = UYARI (ikinci kademe) */
 window.limitsOf = function (sensorId) {
   var s = window.poolFind(sensorId);
-  if (!s) return { min: null, max: null };
-  var lo = (s.amin === null || s.amin === undefined || s.amin === '') ? null : parseFloat(s.amin);
-  var hi = (s.amax === null || s.amax === undefined || s.amax === '') ? null : parseFloat(s.amax);
-  return {
-    min: (lo == null || !isFinite(lo)) ? null : lo,
-    max: (hi == null || !isFinite(hi)) ? null : hi
+  var num = function (v) {
+    if (v === null || v === undefined || v === '') return null;
+    var f = parseFloat(v);
+    return isFinite(f) ? f : null;
   };
+  if (!s) return { min: null, max: null, wmin: null, wmax: null };
+  return { min: num(s.amin), max: num(s.amax), wmin: num(s.wmin), wmax: num(s.wmax) };
 };
 
 window.hasLimits = function (sensorId) {
   var l = window.limitsOf(sensorId);
-  return l.min != null || l.max != null;
+  return l.min != null || l.max != null || l.wmin != null || l.wmax != null;
 };
 
-/* Esik yaz: webhook sensoru -> SUNUCU (tum ekranlar), preset sensoru -> yalnizca bu ekran */
+/* Esik yaz: webhook sensoru -> SUNUCU (tum ekranlar), preset sensoru -> yalnizca bu ekran.
+   side: 'min' | 'max' (ALARM)  ya da  'wmin' | 'wmax' (UYARI) */
+window.LIMKEY = { min: 'amin', max: 'amax', wmin: 'wmin', wmax: 'wmax' };
 window.setLimit = function (sensorId, side, raw) {
   var txt = (raw == null) ? '' : String(raw).trim();
   var val = (txt === '') ? null : parseFloat(txt.replace(',', '.'));
   if (val != null && !isFinite(val)) val = null;
-  var key = (side === 'min') ? 'amin' : 'amax';
+  var key = window.LIMKEY[side];
+  if (!key) return;
 
   if (window.isPresetOnly(sensorId)) {
     window.PPOOL.forEach(function (s) { if (s.sensor_id === sensorId) s[key] = val; });
@@ -3136,7 +3203,7 @@ window.setLimit = function (sensorId, side, raw) {
     return;
   }
 
-  var qs = (side === 'min' ? 'min=' : 'max=') + (val == null ? '' : encodeURIComponent(val));
+  var qs = side + '=' + (val == null ? '' : encodeURIComponent(val));
   fetch('/api/sensors/' + encodeURIComponent(sensorId) + '/limits?' + qs, { method: 'POST' })
     .then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -3146,37 +3213,40 @@ window.setLimit = function (sensorId, side, raw) {
     .catch(function (e) { window.showError('Esik kaydedilemedi: ' + e.message); });
 };
 
-/* Bir degerin esik disinda olup olmadigi */
-window.isOut = function (sensorId, v) {
-  if (v == null || !isFinite(v)) return false;
+/* Degerin seviyesi: 2 = ALARM esigi disinda, 1 = UYARI esigi disinda, 0 = normal.
+   ALARM onceliklidir: iki esik de asildiysa sonuc 2'dir. */
+window.levelOf = function (sensorId, v) {
+  if (v == null || !isFinite(v)) return 0;
   var l = window.limitsOf(sensorId);
-  if (l.min != null && v < l.min) return true;
-  if (l.max != null && v > l.max) return true;
-  return false;
+  if ((l.min != null && v < l.min) || (l.max != null && v > l.max)) return 2;
+  if ((l.wmin != null && v < l.wmin) || (l.wmax != null && v > l.wmax)) return 1;
+  return 0;
 };
 
+/* Geriye uyumluluk: ALARM esiginin disinda mi */
+window.isOut = function (sensorId, v) { return window.levelOf(sensorId, v) === 2; };
+
 /* Son degerleri esiklerle karsilastirir.
-   TUTMA (latch): esik bir kez asildiginda alarm EN AZ ALARM_HOLD_MS surer.
-   Deger hemen normale donse bile alarm erken sonmez -- anlik sicramalar
-   gozden kacmaz. Her sensorun kendi sayaci vardir; biri sonerken digerini
-   etkilemez. */
+   TUTMA (latch): esik bir kez asildiginda alarm/uyari EN AZ ALARM_HOLD_MS surer.
+   Deger hemen normale donse bile erken sonmez -- anlik sicramalar gozden kacmaz.
+   Her sensorun ve her kademenin kendi sayaci vardir; biri sonerken digerini etkilemez. */
 window.evalAlarms = function () {
   var now = Date.now(), live = {};
 
   window.allSensors().forEach(function (s) { live[s.sensor_id] = true; });
   /* havuzdan silinen sensorun alarmi takili kalmasin */
-  Object.keys(window.ALARM_TO).forEach(function (sid) {
-    if (!live[sid]) delete window.ALARM_TO[sid];
+  [window.ALARM_TO, window.WARN_TO].forEach(function (T) {
+    Object.keys(T).forEach(function (sid) { if (!live[sid]) delete T[sid]; });
   });
 
   window.allSensors().forEach(function (s) {
     var sid = s.sensor_id;
-    if (!window.hasLimits(sid)) { delete window.ALARM_TO[sid]; return; }
+    if (!window.hasLimits(sid)) { delete window.ALARM_TO[sid]; delete window.WARN_TO[sid]; return; }
     /* esik disindaysa sayaci HER seferinde tazele -> deger disarida kaldigi
-       surece alarm devam eder, normale donunce 3 sn daha surer */
-    if (window.isOut(sid, window.LASTVAL[sid])) {
-      window.ALARM_TO[sid] = now + window.ALARM_HOLD_MS;
-    }
+       surece devam eder, normale donunce 3 sn daha surer */
+    var lv = window.levelOf(sid, window.LASTVAL[sid]);
+    if (lv === 2) window.ALARM_TO[sid] = now + window.ALARM_HOLD_MS;
+    else if (lv === 1) window.WARN_TO[sid] = now + window.ALARM_HOLD_MS;
   });
 
   window.alarmTick();
@@ -3184,50 +3254,57 @@ window.evalAlarms = function () {
 
 /* Sayaclari suzer ve ekrani gunceller. Veri CEKMEZ; sik ve ucuzdur. */
 window.alarmTick = function () {
-  var now = Date.now(), active = {}, ids = [];
+  var now = Date.now(), active = {}, warn = {}, ids = [], wids = [];
 
   Object.keys(window.ALARM_TO).forEach(function (sid) {
     if (window.ALARM_TO[sid] > now) { active[sid] = true; ids.push(sid); }
     else delete window.ALARM_TO[sid];            /* tutma suresi doldu */
   });
+  Object.keys(window.WARN_TO).forEach(function (sid) {
+    if (window.WARN_TO[sid] <= now) { delete window.WARN_TO[sid]; return; }
+    if (!active[sid]) { warn[sid] = true; wids.push(sid); }   /* ALARM varsa UYARI gosterilmez */
+  });
 
   window.ALARM = active;
+  window.WARN = warn;
 
-  /* Alarm kumesi degismediyse DOM'a HIC dokunma: boylece hali hazirda
-     yanip sonen kartlarin animasyon fazi SIFIRLANMAZ (her sensor kendi
-     ritminde yanar, birbirini etkilemez). */
-  var sig = ids.sort().join(',');
+  /* Kume degismediyse DOM'a HIC dokunma: boylece hali hazirda yanip sonen
+     kartlarin animasyon fazi SIFIRLANMAZ (her sensor kendi ritminde yanar). */
+  var sig = ids.sort().join(',') + '|' + wids.sort().join(',');
   if (sig === window.ALSIG) {
-    if (ids.length) window.startBeep(); else window.stopBeep();
+    window.syncBeep();
     return;
   }
   window.ALSIG = sig;
 
   window.applyAlarmClasses();
 
-  var names = ids.map(function (sid) {
+  var nameOf = function (sid) {
     var s = window.poolFind(sid);
     return (s && (s.name || '').trim()) || sid;
-  });
+  };
   var bar = document.getElementById('albar');
   var txt = document.getElementById('altxt');
-  if (bar) bar.className = names.length ? 'on' : '';
-  if (txt) txt.textContent = names.length
-    ? (names.length === 1 ? names[0] : names.length + ' sensor esik disi')
-    : '';
+  var t = '';
+  if (ids.length) {
+    t = ids.length === 1 ? 'ALARM: ' + nameOf(ids[0]) : 'ALARM: ' + ids.length + ' sensor';
+    if (wids.length) t += '  |  uyari: ' + wids.length;
+  } else if (wids.length) {
+    t = wids.length === 1 ? 'UYARI: ' + nameOf(wids[0]) : 'UYARI: ' + wids.length + ' sensor';
+  }
+  if (bar) bar.className = ids.length ? 'on' : (wids.length ? 'on warn' : '');
+  if (txt) txt.textContent = t;
 };
 
 /* Havuz kartlari + ilgili grafik cerceveleri.
    classList.toggle zaten var olan sinifi yeniden EKLEMEZ, bu yuzden
    devam eden yanip sonme kesintiye ugramaz. */
 window.applyAlarmClasses = function () {
-  var any = false, k;
-  for (k in window.ALARM) { if (window.ALARM[k]) { any = true; break; } }
-
   var cards = document.querySelectorAll('#poolList .scard');
   for (var i = 0; i < cards.length; i++) {
     var sid = cards[i].getAttribute('data-sid');
     cards[i].classList.toggle('alarm', !!window.ALARM[sid]);
+    cards[i].classList.toggle('warn', !window.ALARM[sid] && !!window.WARN[sid]);
   }
 
   window.CHARTS.forEach(function (C) {
@@ -3235,10 +3312,12 @@ window.applyAlarmClasses = function () {
     var el = document.getElementById('card' + C.i);
     if (!el) return;
     var hit = C.series.some(function (s) { return !!window.ALARM[s.sensor_id]; });
+    var wh = !hit && C.series.some(function (s) { return !!window.WARN[s.sensor_id]; });
     el.classList.toggle('alarm', hit);
+    el.classList.toggle('warn', wh);
   });
 
-  if (any) window.startBeep(); else window.stopBeep();
+  window.syncBeep();
 };
 
 /* --- SESLI IKAZ ------------------------------------------------------------------- */
@@ -3250,7 +3329,7 @@ window.audioCtx = function () {
   return window.ACTX;
 };
 
-/* UC DARBELI IKI TONLU SIREN -- fabrika gurultusunde bile fark edilir.
+/* ALARM: UC DARBELI IKI TONLU SIREN -- fabrika gurultusunde bile fark edilir.
    Kare dalga + hafif detune ikinci osilator sert/tiz bir tini verir;
    yuksek frekanslar (1050/1480 Hz) kulagin en duyarli oldugu banttadir. */
 window.beep = function () {
@@ -3287,16 +3366,60 @@ window.beep = function () {
   } catch (e) {}
 };
 
-window.startBeep = function () {
-  if (window.ALTIMER) return;
-  window.beep();
-  window.ALTIMER = setInterval(window.beep, 1000);   /* israrli tekrar */
+/* UYARI: yumusak iki notali "ding-dong" -- sinus dalga, orta frekans (660 -> 523 Hz),
+   yavas sonumleme ve alarmin yarisi kadar ses. Dikkat ceker ama korkutmaz. */
+window.chime = function () {
+  if (window.MUTED) return;
+  var ctx = window.audioCtx();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') { try { ctx.resume(); } catch (e) {} }
+  try {
+    var vol = Math.max(0, Math.min(1, window.ALARM_VOL)) * 0.5;
+    if (vol <= 0) return;
+    var master = ctx.createGain();
+    master.gain.value = vol;
+    master.connect(ctx.destination);
+    var t = ctx.currentTime + 0.02;
+    [{ f: 660, d: 0.45 }, { f: 523, d: 0.7 }].forEach(function (n) {
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'sine';
+      o.frequency.value = n.f;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.7, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + n.d);
+      o.connect(g); g.connect(master);
+      o.start(t);
+      o.stop(t + n.d + 0.02);
+      t += 0.32;
+    });
+  } catch (e) {}
+};
+
+/* Calan sesi duruma esle: ALARM varsa siren (1 sn), yalnizca UYARI varsa chime (3 sn) */
+window.syncBeep = function () {
+  var any = false, anyW = false, k;
+  for (k in window.ALARM) { if (window.ALARM[k]) { any = true; break; } }
+  for (k in window.WARN) { if (window.WARN[k]) { anyW = true; break; } }
+  if (any) window.startBeep('alarm');
+  else if (anyW) window.startBeep('warn');
+  else window.stopBeep();
+};
+
+window.startBeep = function (mode) {
+  mode = mode || 'alarm';
+  if (window.ALTIMER && window.ALMODE === mode) return;
+  window.stopBeep();
+  window.ALMODE = mode;
+  var fn = mode === 'warn' ? window.chime : window.beep;
+  fn();
+  window.ALTIMER = setInterval(fn, mode === 'warn' ? 3000 : 1000);   /* israrli tekrar */
 };
 
 window.stopBeep = function () {
   if (!window.ALTIMER) return;
   clearInterval(window.ALTIMER);
   window.ALTIMER = null;
+  window.ALMODE = '';
 };
 
 window.toggleMute = function () {
@@ -3352,10 +3475,11 @@ window.drawLimits = function (C, u) {
   var lines = [];
   C.series.forEach(function (s) {
     var l = window.limitsOf(s.sensor_id);
-    if (l.min == null && l.max == null) return;
-    var col = window.colorFor(s.sensor_id);
-    if (l.min != null) lines.push({ v: l.min, k: s.axis, c: col });
-    if (l.max != null) lines.push({ v: l.max, k: s.axis, c: col });
+    /* ALARM esigi kirmizi uzun kesikli, UYARI esigi sari kisa kesikli */
+    if (l.min != null) lines.push({ v: l.min, k: s.axis, c: '#ff5c6c', w: 0 });
+    if (l.max != null) lines.push({ v: l.max, k: s.axis, c: '#ff5c6c', w: 0 });
+    if (l.wmin != null) lines.push({ v: l.wmin, k: s.axis, c: '#ffb454', w: 1 });
+    if (l.wmax != null) lines.push({ v: l.wmax, k: s.axis, c: '#ffb454', w: 1 });
   });
   if (!lines.length) return;
 
@@ -3374,6 +3498,7 @@ window.drawLimits = function (C, u) {
       if (y == null || !isFinite(y)) return;
       if (y < bb.top - 1 || y > bb.top + bb.height + 1) return;
       ctx.strokeStyle = L.c;
+      ctx.setLineDash(L.w ? [Math.round(3 * d), Math.round(4 * d)] : [Math.round(8 * d), Math.round(5 * d)]);
       ctx.beginPath();
       ctx.moveTo(bb.left, y);
       ctx.lineTo(bb.left + bb.width, y);
@@ -4457,6 +4582,7 @@ window.savePreset = function () {
       return {
         influx_name: s.sensor_id, name: s.name || '', unit: s.unit || '',
         min: l.min, max: l.max,         /* alarm esikleri preset ile birlikte tasinir */
+        wmin: l.wmin, wmax: l.wmax,     /* uyari esikleri de */
         expr: s.expr || '',             /* hesap kartlarinin formulu de tasinir */
         manual: !!s.manual,
         /* sensor bazli kaynak: bos birakilan alan genel ayardan gelir */
@@ -4861,8 +4987,10 @@ class SensorIn(BaseModel):
     name: Optional[str] = None
     unit: Optional[str] = ""
     sensor_id: Optional[str] = None
-    min: Optional[Any] = None          # alarm alt esigi (opsiyonel)
-    max: Optional[Any] = None          # alarm ust esigi (opsiyonel)
+    min: Optional[Any] = None          # ALARM alt esigi (opsiyonel)
+    max: Optional[Any] = None          # ALARM ust esigi (opsiyonel)
+    wmin: Optional[Any] = None         # UYARI alt esigi (opsiyonel, ikinci kademe)
+    wmax: Optional[Any] = None         # UYARI ust esigi (opsiyonel)
     expr: Optional[str] = None         # HESAP sensoru formulu (opsiyonel, '=' olmadan)
     # --- SENSOR BAZLI KAYNAK (her biri opsiyonel ve BIRBIRINDEN BAGIMSIZ) ---
     db: Optional[str] = None           # verilmezse genel ayardaki db
@@ -4931,9 +5059,11 @@ def upsert_sensor(sid: str, name: str, unit: str,
                   amin: Any = KEEP, amax: Any = KEEP, expr: Any = KEEP,
                   manual: Any = KEEP,
                   db: Any = KEEP, meas: Any = KEEP, url: Any = KEEP,
-                  top: bool = False) -> bool:
+                  top: bool = False,
+                  wmin: Any = KEEP, wmax: Any = KEEP) -> bool:
     """Havuza ekler/gunceller. True donerse YENI kayittir.
-       amin/amax    = KEEP verilirse mevcut esik degerlerine DOKUNULMAZ.
+       amin/amax    = KEEP verilirse mevcut ALARM esiklerine DOKUNULMAZ.
+       wmin/wmax    = UYARI esikleri (ikinci kademe); ayni KEEP / None kurali.
        expr         = KEEP verilirse mevcut formule DOKUNULMAZ, None ise SILINIR.
        manual       = kart arayuzden olusturuldu (formul satiri gosterilir).
        db/meas/url  = sensor bazli kaynak; KEEP dokunmaz, None gecersiz kilmayi
@@ -4950,6 +5080,10 @@ def upsert_sensor(sid: str, name: str, unit: str,
                 item["amin"] = amin
             if amax is not KEEP:
                 item["amax"] = amax
+            if wmin is not KEEP:
+                item["wmin"] = wmin
+            if wmax is not KEEP:
+                item["wmax"] = wmax
             if expr is not KEEP:
                 item["expr"] = expr
             if manual is not KEEP:
@@ -4962,6 +5096,8 @@ def upsert_sensor(sid: str, name: str, unit: str,
                 item["url"] = url
             item.setdefault("amin", None)
             item.setdefault("amax", None)
+            item.setdefault("wmin", None)
+            item.setdefault("wmax", None)
             item.setdefault("expr", None)
             item.setdefault("manual", False)
             item.setdefault("db", None)
@@ -4973,6 +5109,8 @@ def upsert_sensor(sid: str, name: str, unit: str,
         "sensor_id": sid, "name": name, "unit": unit,
         "amin": None if amin is KEEP else amin,
         "amax": None if amax is KEEP else amax,
+        "wmin": None if wmin is KEEP else wmin,
+        "wmax": None if wmax is KEEP else wmax,
         "expr": None if expr is KEEP else expr,
         "manual": False if manual is KEEP else bool(manual),
         "db": None if db is KEEP else db,
@@ -4991,7 +5129,8 @@ async def _add_sensor(sid: str, name: str, unit: str,
                       raw_min: Any = KEEP, raw_max: Any = KEEP,
                       raw_expr: Any = KEEP, manual: Any = KEEP,
                       raw_db: Any = KEEP, raw_meas: Any = KEEP,
-                      raw_url: Any = KEEP) -> Dict[str, Any]:
+                      raw_url: Any = KEEP,
+                      raw_wmin: Any = KEEP, raw_wmax: Any = KEEP) -> Dict[str, Any]:
     """POST ve GET webhook'larinin ORTAK govdesi."""
     sid = (sid or "").strip()
     if not sid:
@@ -5008,7 +5147,8 @@ async def _add_sensor(sid: str, name: str, unit: str,
                             parse_source(raw_db),
                             parse_source(raw_meas),
                             parse_source(raw_url, is_url=True),
-                            top=manual is True)
+                            top=manual is True,
+                            wmin=parse_limit(raw_wmin), wmax=parse_limit(raw_wmax))
     await hub.broadcast(pool_payload())
     rec = next((s for s in state["pool_sensors"] if s["sensor_id"] == sid), {})
     eff_url, eff_db, eff_meas = sensor_source(sid)
@@ -5016,6 +5156,7 @@ async def _add_sensor(sid: str, name: str, unit: str,
         "ok": True, "created": created,
         "influx_name": sid, "name": name, "unit": unit,
         "min": rec.get("amin"), "max": rec.get("amax"),
+        "wmin": rec.get("wmin"), "wmax": rec.get("wmax"),
         "expr": rec.get("expr"), "manual": rec.get("manual", False),
         # kartin KENDI gecersiz kilmasi (bos = genel ayar kullaniliyor)
         "db": rec.get("db"), "measurement": rec.get("meas"), "influx_url": rec.get("url"),
@@ -5037,6 +5178,8 @@ async def api_webhook(payload: SensorIn) -> JSONResponse:
         KEEP if payload.db is None else payload.db,
         KEEP if payload.resolved_meas() is None else payload.resolved_meas(),
         KEEP if payload.resolved_url() is None else payload.resolved_url(),
+        KEEP if payload.wmin is None else payload.wmin,
+        KEEP if payload.wmax is None else payload.wmax,
     ))
 
 
@@ -5056,6 +5199,8 @@ async def api_webhook_get(
     meas: Optional[str] = None,
     influx_url: Optional[str] = None,
     url: Optional[str] = None,
+    wmin: Optional[str] = None,
+    wmax: Optional[str] = None,
 ) -> JSONResponse:
     """GOVDESIZ webhook -- her sey query string'de.
 
@@ -5080,6 +5225,7 @@ async def api_webhook_get(
         KEEP if db is None else db,
         KEEP if (measurement is None and meas is None) else (measurement if measurement is not None else meas),
         KEEP if (influx_url is None and url is None) else (influx_url if influx_url is not None else url),
+        wmin, wmax,
     ))
 
 
@@ -5183,8 +5329,10 @@ async def api_webhook_get_bulk(s: str = "", replace: int = 0) -> JSONResponse:
 @app.post("/api/sensors/{sensor_id}/limits")
 async def api_set_limits(sensor_id: str,
                          min: Optional[str] = None,
-                         max: Optional[str] = None) -> JSONResponse:
-    """Alarm esiklerini ayarlar.
+                         max: Optional[str] = None,
+                         wmin: Optional[str] = None,
+                         wmax: Optional[str] = None) -> JSONResponse:
+    """ALARM (min/max) ve UYARI (wmin/wmax) esiklerini ayarlar.
        Parametre HIC verilmezse o esige dokunulmaz; BOS verilirse esik kaldirilir.
        /api/sensors/P1/limits?min=0&max=250   -> ikisini de ayarla
        /api/sensors/P1/limits?min=            -> SADECE alt esigi kaldir"""
@@ -5193,11 +5341,13 @@ async def api_set_limits(sensor_id: str,
     found = any(s["sensor_id"] == sensor_id for s in state["pool_sensors"])
     if not found:
         raise HTTPException(status_code=404, detail="Sensor havuzda yok.")
-    upsert_sensor(sensor_id, "", "", parse_limit(min), parse_limit(max))
+    upsert_sensor(sensor_id, "", "", parse_limit(min), parse_limit(max),
+                  wmin=parse_limit(wmin), wmax=parse_limit(wmax))
     await hub.broadcast(pool_payload())
     rec = next((s for s in state["pool_sensors"] if s["sensor_id"] == sensor_id), {})
     return JSONResponse({"ok": True, "sensor_id": sensor_id,
                          "min": rec.get("amin"), "max": rec.get("amax"),
+                         "wmin": rec.get("wmin"), "wmax": rec.get("wmax"),
                          "sensors": state["pool_sensors"]})
 
 
@@ -5219,7 +5369,8 @@ async def api_bulk_sensors(payload: BulkSensorsIn) -> JSONResponse:
                       parse_source(KEEP if item.db is None else item.db),
                       parse_source(KEEP if item.resolved_meas() is None else item.resolved_meas()),
                       parse_source(KEEP if item.resolved_url() is None else item.resolved_url(),
-                                   is_url=True))
+                                   is_url=True),
+                      wmin=parse_limit(item.wmin), wmax=parse_limit(item.wmax))
     await hub.broadcast(pool_payload())
     return JSONResponse({"ok": True, "sensors": state["pool_sensors"], "skipped": skipped})
 
