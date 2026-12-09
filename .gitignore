@@ -24,3 +24,6 @@ tests/out/*
 
 # NSSM (derle.bat indirir)
 packaging/tools/
+
+# derle.bat uretir (surum kodu)
+version.txt

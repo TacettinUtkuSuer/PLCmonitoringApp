@@ -1,5 +1,5 @@
 ; ==========================================================================================
-;  Bench Monitor - Inno Setup kurulum betigi  ->  Output\kur.exe
+;  Bench Monitor - Inno Setup kurulum betigi  ->  Output\kur-<surum>.exe
 ;  Derleme: derle.bat (once PyInstaller ciktisini ve nssm.exe'yi hazirlar)
 ;
 ;  Program : C:\Program Files\BenchMonitor      (normal kullanici silemez/degistiremez)
@@ -15,7 +15,7 @@
 #define DefaultPort  "8989"
 #define FwRule       "Bench Monitor"
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "0.0.0.0"
 #endif
 
 [Setup]
@@ -31,11 +31,11 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\Output
-OutputBaseFilename=kur
+OutputBaseFilename=kur-{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-UninstallDisplayName={#AppName}
+UninstallDisplayName={#AppName} {#AppVersion}
 UninstallDisplayIcon={app}\BenchMonitor.exe
 CloseApplications=no
 

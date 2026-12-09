@@ -60,7 +60,9 @@ Arayüzde "InfluxDB Bağlantı Ayarları" penceresinden değiştirilir. Bunlar *
 Hesap kartının değişken adı `CALC_<AD>` (`calcIdFor`). Kart adı değişince değişken adı da değişir (`changeCardId` → `/rename`) ve onu kullanan diğer formüller `fxRename` ile aynı anda yeniden yazılır; grafik serileri, renk, alarm bağlantısı taşınır. Düz kartlarda (InfluxDB alanı) ad sadece etikettir.
 Formülde havuzda kartı **olmayan** bir ad (ör. `=P1 - P9`) hata değildir: InfluxDB alanı sayılır ve doğrudan okunur (`fxExternal`); sadece geçersiz ad (`fxBadNames`) hatadır.
 `ma` penceresi **örnek sayısıdır**: grafikte 1 örnek = 1 GROUP BY kovası, alarmda 1 örnek = 1 yoklama (`refresh_ms`). Pencere dolana kadar boş; penceredeki boşluklar atlanır; iç içe kullanılabilir.
-Low-pass filtre fonksiyonu yok; yumuşatma için `ma()` kullanılıyor.
+**Filtreler** (`fxState`, zaman damgasıyla çalışır → grafikte ve alarmda aynı davranır): `lpf(x, τ)` alçak geçiren 1. derece RC (τ saniye, $f_c = 1/(2\pi\tau)$, ilk örnekte y = x), `hpf(x, τ)` yüksek geçiren (ilk örnekte 0), `median(x, n)` ortanca (n örnek, spike siler), `deriv(x)` birim/s. τ ve n **sabit** olmalı (derlemede denetlenir). Durum `ctx.mem`'de düğüm başına, indeks ileri doğru doldurulur (O(n)); `ctx.time(i)` saniye: grafikte `j.t`, canlıda `FXSNAP[i].ts`. Önizlemede (ctx yok) boş döner. Grafikte yalnız görünen aralıkta hesaplandığından sol başta ~3τ ısınma olur.
+
+**Yardım penceresi** (üst çubuk "? Yardim"): `window.FXDOC` satırları `[grup, imza, açıklama, birim, örnek]` + `HELP_RULES`; arama kutusu, Esc kapatır. **Yeni bir FXFUN eklenince FXDOC'a satır eklenmeli**: `test_help.js` FXFUN'daki her adın FXDOC'ta olduğunu denetler.
 
 ## Alarm: iki kademe (UYARI + ALARM)
 
@@ -77,9 +79,10 @@ Low-pass filtre fonksiyonu yok; yumuşatma için `ma()` kullanılıyor.
 - Seçim modunda tıklama/çift tık zoom'a gitmez (host'ta capture + stopPropagation); mod kapalıyken davranış aynı. Esc modu kapatır (çizim kalır), ✕ temizler, seri grafikten çıkarılırsa çizim kendiliğinden kalkar. Preset'e kaydedilmez.
 - Maliyet: yalnızca seçim varken ~genişlik/3 noktada hesap; ölçüm grafik başına ~0,07 ms ek.
 
-## Soğutucu: `r1233zde_satTemp(P)`
+## Soğutucu: `r1233zde_satTemp(P)` / `r1233zde_satPre(T)`
 
 - `P` [bar, **mutlak**] → doyma sıcaklığı [°C]. Gösterge basıncı için `r1233zde_satTemp(P1 + 1.01325)`. R1233zd(E) saf akışkan: doymuş sıvı = doymuş buhar sıcaklığı, tek fonksiyon.
+- `r1233zde_satPre(T)`: T [°C] → doyma basıncı [bar, mutlak]; aynı tablonun tersi (ln P – 1/T doğrusal), CoolProp'a göre en kötü bağıl hata ~%0,004; aralık −64,13 … 165,71 °C, dışında boş.
 - CoolProp'tan üretilmiş 400 noktalık tablo `main.py` içinde gömülü (`@@R1233ZDE_TABLE_BEGIN@@`); çalışma anında CoolProp **gerekmez**. Yenilemek: `pip install CoolProp && python tools/gen_r1233zde.py`. Ara değer: 1/T ile ln P doğrusal; CoolProp'a göre en kötü hata ~0,002 K. Aralık 0,01 bar – kritik basınç (35,83 bar); dışında sonuç boş.
 
 ## Malzeme tabloları (`materials.json`, veri klasöründe; tüm PC'ler ortak)
@@ -90,13 +93,19 @@ Low-pass filtre fonksiyonu yok; yumuşatma için `ma()` kullanılıyor.
 - Ad: harfle başlar, `A-Z a-z 0-9 _`, en fazla 32. Aynı ad (harf farkı dahil) üzerine yazar.
 - Uçlar: `GET /api/materials`, `POST /api/materials/{ad}` (JSON `{csv, dry}`; `dry=true` sadece doğrular), `DELETE /api/materials/{ad}`.
 
+## Sürüm kodu: `YY.AA.GG.N` (ör. `26.12.09.1`)
+
+- `tools/version.py`: HEAD commit'inin Türkiye saatine göre (sabit UTC+3) günü + o gün `main`'in **ana zincirine** (`--first-parent`) giren kaçıncı değişiklik. PR/test çalıştırmaları ve dal commit'leri sayılmaz; aynı commit hep aynı numara. Tam geçmiş gerekir (CI `fetch-depth: 0`).
+- Aynı numara her yerde: CI → `derle.bat <ver>` → `version.txt` pakete girer → `main.py` `read_version()` (`BENCHMONITOR_VERSION` > `_MEIPASS/version.txt` > `dev`) → `/api/meta.version`, `/api/health.app_version` (`version` alanı InfluxDB'nin), üst çubukta `#appver`, sekme başlığı. Inno: `OutputBaseFilename=kur-<ver>`, `AppVersion`, Windows uygulama listesi. GitHub: artifact `kur-<ver>`, her `main` derlemesinde Release `v<ver>` + `kur-<ver>.exe` (kalıcı). CI duman testi exe'nin bildirdiği sürümün beklenenle aynı olduğunu denetler.
+- `python main.py` ile `dev` görünür. `derle.bat` sürüm verilmezse `tools\version.py`'den hesaplar.
+
 ## Testler (`tests/`)
 
 Ortamda FastAPI olmadığında çalışsın diye shim'ler kullanıldı:
 - `serve_test.py`: fastapi/pydantic/httpx/uvicorn için asgari shim kurar, **gerçek** `main.py`'yi stdlib http.server ile 8989'da servis eder. `python tests/serve_test.py [port]`
 - `stub.py`: arayüzü test etmek için sahte (eski) sunucu; `serve_test.py` tercih edin.
-- Python birim testleri: `python tests/test_backend.py` (91 test), `python tests/test_source.py` (47 test). Son durum: hepsi geçiyor.
-- Tarayıcı testleri (Node + Playwright, sunucu 8989'da açık olmalı): `test_ui.js`, `test_fx.js` (126), `test_ma.js` (34), `test_alarm_regress.js` (25), `test_pool_order.js` (20, sıralama / yeni kart üstte / havuz dışı sensör / preset sırası), `test_alarm2.js` (39; iki kademe + `r1233zde_satTemp`), `test_fit.js` (27; eğim/eğri aracı, gerçek fare tıklamalarıyla), `test_materials.js` (31; WebSocket kontrolü olduğu için **gerçek** `python main.py` ile çalıştırın, shim WS desteklemez), `test.js`. Bilinen: `test_ui.js` alarm bölümü değerleri `/api/test/force` ile zorlar; bu uç yalnızca `stub.py`'de var, `serve_test.py` ile o bölüm rastgele MOCK dalgalarıyla koşar ve sonuç her çalıştırmada değişir (deterministik karşılıkları: `test_alarm_regress.js`, `test_alarm2.js`). `test.js` 7. bölümde önceden beri kalan hata var. `shot*.js` ekran görüntüsü alır → `tests/out/`.
+- Python birim testleri: `python tests/test_backend.py` (95 test), `python tests/test_source.py` (47 test), `python tests/test_version.py` (8; geçici git deposunda gün sınırı / dal commit'leri). Son durum: hepsi geçiyor.
+- Tarayıcı testleri (Node + Playwright, sunucu 8989'da açık olmalı): `test_ui.js`, `test_fx.js` (126), `test_ma.js` (34), `test_alarm_regress.js` (25), `test_pool_order.js` (20, sıralama / yeni kart üstte / havuz dışı sensör / preset sırası), `test_alarm2.js` (39; iki kademe + `r1233zde_satTemp`), `test_fit.js` (27; eğim/eğri aracı, gerçek fare tıklamalarıyla), `test_help.js` (32; yardım penceresi + filtreler + `satPre` + sürüm gösterimi; `BENCHMONITOR_VERSION=x serve_test.py` + `EXPECT_VERSION=x`), `test_materials.js` (31; WebSocket kontrolü olduğu için **gerçek** `python main.py` ile çalıştırın, shim WS desteklemez), `test.js`. Bilinen: `test_ui.js` alarm bölümü değerleri `/api/test/force` ile zorlar; bu uç yalnızca `stub.py`'de var, `serve_test.py` ile o bölüm rastgele MOCK dalgalarıyla koşar ve sonuç her çalıştırmada değişir (deterministik karşılıkları: `test_alarm_regress.js`, `test_alarm2.js`). `test.js` 7. bölümde önceden beri kalan hata var. `shot*.js` ekran görüntüsü alır → `tests/out/`.
 - `demo_queries.py`: P1/T3/N5 için üretilen InfluxQL sorgularını yazdırır (InfluxDB'ye bağlanmaz).
 
 Gerçek FastAPI kuruluysa doğrudan `python main.py` ile de test edilebilir.
@@ -114,6 +123,6 @@ Hedef: çift tıklanan tek kurulum dosyası (`kur.exe`). Kimse yanlışlıkla ka
 - **PyInstaller:** `--onedir --noconsole --collect-submodules uvicorn` (`--onefile` değil: servis her durdurulduğunda/öldürüldüğünde `%TEMP%\_MEI*` artığı bırakır, açılış yavaş, antivirüs daha çok takılır. Tek dosya ihtiyacını zaten `kur.exe` karşılıyor).
 - **Servis:** NSSM (`packaging\tools\nssm.exe`, `derle.bat` ilk seferde indirir, repoya girmez). Ad `BenchMonitor`, LocalSystem, otomatik başlar, çökerse 5 sn sonra yeniden başlar (+ `sc failure`).
 - **Kurulum:** `packaging/BenchMonitor.iss` (Inno Setup 6). Sihirbaz portu bir kez sorar (varsayılan 8989, güncellemede önceki değer; sessiz kurulumda `kur.exe /SILENT /PORT=9000`) → servise `BENCHMONITOR_PORT` olarak verilir. Program `C:\Program Files\BenchMonitor`, veri `C:\ProgramData\BenchMonitor` (Kullanıcılar sadece okur), güvenlik duvarı kuralı "Bench Monitor" (seçilen TCP port), masaüstü + Başlat menüsü `http://localhost:<port>` kısayolu. Portu sonradan değiştirmek: `kur.exe`'yi yeniden çalıştır. Güncellemede önce servis durur. Kaldırmada servis + güvenlik duvarı kuralı silinir, veri korunur.
-- **CI:** `.github/workflows/windows-kurulum.yml`: Linux'ta Python testleri → `windows-latest`'te `derle.bat` + exe duman testi (8989, 9123, `::1`) → `kur.exe` artifact. Exe **yalnızca** `main`'e push'ta, `v*` etiketinde ve elle başlatmada (`workflow_dispatch`) derlenir; dallarda derlenmez. `main`'e açılan PR'larda sadece Python testleri koşar. `v*` etiketi basılınca Releases'a da konur (`git tag v1.0.0 && git push origin v1.0.0`).
+- **CI:** `.github/workflows/windows-kurulum.yml`: Linux'ta Python testleri (backend, source, version) → `windows-latest`'te sürüm hesabı + `derle.bat` + exe duman testi (8989, 9123, `::1`, sürüm eşleşmesi) → artifact `kur-<ver>` + Release `v<ver>`. Exe **yalnızca** `main`'e push'ta ve elle başlatmada derlenir; dallarda derlenmez. `main`'e açılan PR'larda sadece Python testleri koşar. Elle etiket basmaya gerek yok (her `main` derlemesi kendi Release'ini oluşturur).
 
 Notlar: PyInstaller exe'leri bazı antivirüslerde yanlış alarm verebilir (gerekirse Nuitka alternatif). Kaynak kod exe'den çıkarılabilir, gizlilik sağlamaz.

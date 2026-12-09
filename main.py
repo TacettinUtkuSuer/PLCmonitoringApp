@@ -62,6 +62,29 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 DEFAULT_PORT = 8989
 
 
+def read_version() -> str:
+    """Surum kodu (YY.AA.GG.N, tools/version.py). derle.bat onu version.txt olarak
+       pakete koyar; BENCHMONITOR_VERSION ortam degiskeni ustune yazar. Paketsiz
+       calismada (python main.py) 'dev'."""
+    env = (os.environ.get("BENCHMONITOR_VERSION") or "").strip()
+    if env:
+        return env
+    for d in (getattr(sys, "_MEIPASS", None), os.path.dirname(os.path.abspath(__file__))):
+        if not d:
+            continue
+        try:
+            with open(os.path.join(d, "version.txt"), "r", encoding="utf-8-sig") as fh:
+                txt = fh.read().strip()
+            if txt:
+                return txt
+        except OSError:
+            pass
+    return "dev"
+
+
+APP_VERSION = read_version()
+
+
 def get_port() -> int:
     """Dinlenecek port: BENCHMONITOR_PORT ortam degiskeni (kurulumda sorulur), yoksa 8989."""
     try:
@@ -621,6 +644,7 @@ button,select,input{font-family:inherit}
 #top{height:46px;display:flex;align-items:center;gap:10px;padding:0 12px;background:var(--panel);border-bottom:1px solid var(--line)}
 #brand{font-weight:700;letter-spacing:.6px;font-size:14px;color:#fff;white-space:nowrap}
 #brand span{color:var(--accent)}
+#brand small{font-size:10px;font-weight:400;letter-spacing:0;color:var(--dim);margin-left:4px}
 .sep{width:1px;height:24px;background:var(--line)}
 .btn{background:var(--panel2);border:1px solid var(--line);color:var(--txt);padding:5px 10px;border-radius:4px;cursor:pointer;font-size:12px}
 .btn:hover{border-color:var(--accent);color:#fff}
@@ -813,6 +837,22 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
   color:var(--txt);border:1px solid var(--line);border-radius:3px;padding:6px;box-sizing:border-box}
 #matModal .units td:nth-child(2){font-weight:700;color:var(--warn)}
 #matMsg{min-height:16px;margin-top:6px}
+#helpMask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:900;align-items:center;justify-content:center}
+#helpModal{background:var(--panel);border:1px solid var(--line);border-radius:6px;width:900px;max-width:96vw;
+  max-height:92vh;display:flex;flex-direction:column;font-size:12px}
+#helpHead{display:flex;align-items:center;gap:10px;padding:12px 16px 8px;border-bottom:1px solid var(--line)}
+#helpHead h3{margin:0;font-size:14px;flex:none}
+#helpQ{flex:1;padding:5px 8px}
+#helpBody{overflow:auto;padding:4px 16px 14px}
+#helpBody h4{margin:14px 0 4px;font-size:12px;color:var(--accent);text-transform:uppercase;letter-spacing:.5px}
+#helpBody table{border-collapse:collapse;width:100%;table-layout:fixed}
+#helpBody td{border-bottom:1px solid var(--line);padding:4px 6px;vertical-align:top;overflow-wrap:anywhere}
+#helpBody td.sig{width:24%}
+#helpBody td.un{color:var(--warn);width:24%}
+#helpBody td.ex{width:20%}
+#helpBody code{background:#0f131c;padding:1px 4px;border-radius:3px;color:var(--accent);font-family:Consolas,monospace}
+#helpBody .ex{color:var(--dim)}
+#helpBody .rules li{margin:2px 0}
 #matMsg.bad{color:var(--bad)} #matMsg.ok{color:var(--ok)}
 </style>
 </head>
@@ -822,7 +862,7 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
 
 <!-- ================= TOP BAR ================= -->
 <div id="top">
-  <div id="brand">TEST BENCH <span>MONITOR</span></div>
+  <div id="brand">TEST BENCH <span>MONITOR</span> <small id="appver" title="Surum (YY.AA.GG.N): GitHub'daki kur-SURUM.exe ile ayni"></small></div>
   <div class="sep"></div>
   <span style="font-size:11px;color:var(--dim)">Tumu:</span>
   <button class="btn sm" onclick="window.setAllLive(true)" title="Tum grafikleri canliya al">&#9679; LIVE</button>
@@ -839,6 +879,7 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
   <div class="sep"></div>
   <span id="dbstat"><span id="dbdot"></span><span id="dbtxt">baglanti bekleniyor</span></span>
   <div class="sep"></div>
+  <button class="btn" onclick="window.openHelp()" title="Formul fonksiyonlari: ne yapar, ne alir, hangi birimde">? Yardim</button>
   <button class="btn" onclick="window.openMaterials()"
           title="Malzeme tablolari (CSV): formulde AD_dens(sicaklik) gibi kullanilir">&#9879; Malzemeler</button>
   <button class="btn" onclick="window.openSettings()">&#9881; Ayarlar</button>
@@ -879,6 +920,18 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
       <button class="btn" onclick="window.testSettings()">Baglantiyi Test Et</button>
       <button class="btn" onclick="window.saveSettings()">Kaydet</button>
     </div>
+  </div>
+</div>
+
+<!-- ================= YARDIM MODAL ================= -->
+<div id="helpMask">
+  <div id="helpModal">
+    <div id="helpHead">
+      <h3>? Formul Yardimi</h3>
+      <input type="text" id="helpQ" placeholder="ara: lpf, basinc, ortalama..." spellcheck="false">
+      <button class="btn" onclick="window.closeHelp()">Kapat</button>
+    </div>
+    <div id="helpBody"></div>
   </div>
 </div>
 
@@ -2634,6 +2687,14 @@ window.FXFUN.mean = window.FXFUN.avg;
 window.FXFUN["if"] = [3, 3, null];          /* tembel: govdesi fxRun icinde */
 window.FXFUN.coalesce = [1, -1, null];      /* tembel: ilk BOS OLMAYAN degeri verir */
 window.FXFUN.ma = [2, 2, null];             /* GECMISE BAKAN: govdesi fxRun icinde */
+/* FILTRELER (gecmise bakan, ZAMAN damgasiyla calisir -> grafikte ve alarmda ayni davranir):
+   lpf(x, tau) alcak geciren, hpf(x, tau) yuksek geciren (tau saniye, 1. derece RC),
+   median(x, n) ortanca (n ornek, tekil sicramalari siler), deriv(x) degisim hizi [birim/s] */
+window.FXFUN.lpf = [2, 2, null];
+window.FXFUN.hpf = [2, 2, null];
+window.FXFUN.median = [2, 2, null];
+window.FXFUN.deriv = [1, 1, null];
+window.FXTAU_MAX = 1e6;                     /* lpf/hpf icin en buyuk zaman sabiti [s] */
 window.FXMA_MAX = 5000;                     /* ma() icin en buyuk pencere */
 
 /* --- SOGUTUCU DOYMA SICAKLIGI:  r1233zde_satTemp(P) --------------------------------
@@ -2670,6 +2731,26 @@ window.satTempFn = function (tab) {
   };
 };
 window.FXFUN.r1233zde_sattemp = [1, 1, window.satTempFn(window.R1233ZDE_SAT)];
+
+/* r1233zde_satPre(T): T [degC] -> doyma basinci [bar, MUTLAK]. Ayni tablonun tersi:
+   ln(P) ile 1/T arasinda dogrusal. Aralik disinda (-64.13 .. 165.71 degC) bos. */
+window.satPreFn = function (tab) {
+  var lnP = tab.P.map(Math.log), T = tab.T, n = T.length;
+  return function (a) {
+    var tc = a[0];
+    if (tc == null || !isFinite(tc)) return null;
+    var tk = tc + 273.15;
+    if (tk < T[0] || tk > T[n - 1]) return null;
+    var lo = 0, hi = n - 1, mid;
+    while (hi - lo > 1) {
+      mid = (lo + hi) >> 1;
+      if (T[mid] <= tk) lo = mid; else hi = mid;
+    }
+    var f = (1 / tk - 1 / T[lo]) / (1 / T[hi] - 1 / T[lo]);
+    return Math.exp(lnP[lo] + (lnP[hi] - lnP[lo]) * f);
+  };
+};
+window.FXFUN.r1233zde_satpre = [1, 1, window.satPreFn(window.R1233ZDE_SAT)];
 
 /* --- 1) Sozcuk cozumleyici -------------------------------------------------------- */
 window.fxLex = function (src) {
@@ -2793,14 +2874,20 @@ window.fxParse = function (src) {
         if (args.length < spec[0] || (spec[1] >= 0 && args.length > spec[1])) {
           throw new Error(key + '() icin arguman sayisi hatali');
         }
-        if (key === 'ma') {
+        if (key === 'ma' || key === 'median') {
           /* Pencere SABIT olmali: her noktada degisen bir pencere ne grafikte
              ne de alarmda anlamli olurdu; hatayi kullaniciya burada soyleriz. */
           if (!args[1] || args[1].t !== 'n' || !(args[1].v >= 1) || args[1].v > window.FXMA_MAX) {
-            throw new Error('ma() penceresi 1 ile ' + window.FXMA_MAX +
-                            ' arasi SABIT bir sayi olmali (ornek: ma(P1, 5))');
+            throw new Error(key + '() penceresi 1 ile ' + window.FXMA_MAX +
+                            ' arasi SABIT bir sayi olmali (ornek: ' + key + '(P1, 5))');
           }
           args[1] = { t: 'n', v: Math.floor(args[1].v) };
+        }
+        if (key === 'lpf' || key === 'hpf') {
+          if (!args[1] || args[1].t !== 'n' || !(args[1].v > 0) || args[1].v > window.FXTAU_MAX) {
+            throw new Error(key + '() zaman sabiti SABIT ve 0\'dan buyuk bir sayi olmali, saniye ' +
+                            '(ornek: ' + key + '(P1, 5))');
+          }
         }
         return { t: 'f', f: key, args: args };
       }
@@ -2846,7 +2933,7 @@ window.fxCompile = function (src) {
    grafikte yanlis sayi degil BOSLUK gorunur.  0'a bolme ve NaN de bosa dusurulur. */
 window.fxRun = function (ast, get, ctx) {
   var ev = function (nd) {
-    var i, v, x, y, r, vals, w, cur, sum, cnt, spec;
+    var i, v, x, y, r, vals, w, cur, sum, cnt, spec, win;
     switch (nd.t) {
       case 'n': return nd.v;
       case 'r':
@@ -2894,6 +2981,26 @@ window.fxRun = function (ast, get, ctx) {
           }
           return null;
         }
+        if (nd.f === 'lpf' || nd.f === 'hpf' || nd.f === 'deriv') {
+          /* durumlu filtreler: ctx.mem + ctx.time gerekir (onizlemede yok -> bos) */
+          if (!ctx || !ctx.mem || !ctx.time) return null;
+          return window.fxState(nd, ev, ctx);
+        }
+        if (nd.f === 'median') {                   /* ortanca: son n ornek, bos olanlar atlanir */
+          if (!ctx) return null;
+          w = nd.args[1].v | 0;
+          cur = ctx.index();
+          if (cur + 1 < w) return null;
+          win = [];
+          for (i = cur - w + 1; i <= cur; i++) {
+            v = ctx.seek(i, ev, nd.args[0]);
+            if (v != null && isFinite(v)) win.push(v);
+          }
+          if (!win.length) return null;
+          win.sort(function (a, b) { return a - b; });
+          r = win.length >> 1;
+          return (win.length % 2) ? win[r] : (win[r - 1] + win[r]) / 2;
+        }
         if (nd.f === 'ma') {                       /* GECMISE BAKAN: hareketli ortalama */
           /* ma(ifade, N) = ifadenin SON N ornegindeki ortalamasi.
              ctx yoksa (ornegin kart onizlemesi) gecmis de yoktur -> bos. */
@@ -2924,6 +3031,42 @@ window.fxRun = function (ast, get, ctx) {
     return null;
   };
   try { return ev(ast); } catch (e) { return null; }
+};
+
+/* --- 5b) Durumlu filtreler: lpf / hpf / deriv ---------------------------------------
+   Her ornek bir oncekine baglidir. Degerler dugum (AST) basina ctx.mem'de tutulur ve
+   en son hesaplanan indeksten itibaren ILERI dogru doldurulur: ornek basina bir kez
+   hesap (O(n)); ic ice kullanim (ma(lpf(P1,5),3), lpf(deriv(P1),2) ...) da calisir.
+   Zaman araligi dt gercek zaman damgalarindan alinir (saniye):
+     lpf:   y += dt/(tau+dt) * (x - y)                 ilk ornekte y = x
+     hpf:   y  = tau/(tau+dt) * (y + x - x_onceki)      ilk ornekte y = 0
+     deriv: (x - x_onceki) / dt                         ilk ornekte bos
+   Bos (veri yok) ornekte cikis bos olur, durum korunur. */
+window.fxState = function (nd, ev, ctx) {
+  var cur = ctx.index();
+  var st = ctx.mem.get(nd);
+  if (!st) { st = { upTo: -1, y: [], px: null, pt: null, py: null }; ctx.mem.set(nd, st); }
+  if (cur <= st.upTo) return st.y[cur] === undefined ? null : st.y[cur];
+  var tau = nd.args[1] ? nd.args[1].v : 0;
+  for (var k = st.upTo + 1; k <= cur; k++) {
+    var x = ctx.seek(k, ev, nd.args[0]), tk = ctx.time(k), out = null;
+    if (x != null && isFinite(x) && tk != null && isFinite(tk)) {
+      if (st.pt == null) {
+        if (nd.f === 'lpf') { st.py = x; out = x; }
+        else if (nd.f === 'hpf') { st.py = 0; out = 0; }
+      } else {
+        var dt = tk - st.pt;
+        if (!(dt > 0)) out = st.py;
+        else if (nd.f === 'lpf') { st.py = st.py + dt / (tau + dt) * (x - st.py); out = st.py; }
+        else if (nd.f === 'hpf') { st.py = tau / (tau + dt) * (st.py + x - st.px); out = st.py; }
+        else { st.py = (x - st.px) / dt; out = st.py; }
+      }
+      st.px = x; st.pt = tk;
+    }
+    st.y[k] = (out == null || !isFinite(out)) ? null : out;
+  }
+  st.upTo = cur;
+  return st.y[cur];
 };
 
 /* --- 6) Havuz baglantisi ----------------------------------------------------------- */
@@ -3022,6 +3165,8 @@ window.fxFillSeries = function (j, order) {
        ilk argumani ISTEDIGI KADAR karmasik olabilir -- ma(P1*2 + T3, 5) gibi. */
     var ctx = {
       index: function () { return at; },
+      time: function (i) { return t[i]; },          /* saniye (filtreler icin) */
+      mem: new Map(),                                /* lpf/hpf/deriv durumu */
       seek: function (i, ev, node) {
         var save = at;
         at = i;
@@ -3064,8 +3209,12 @@ window.fxFillValues = function (values, order) {
     if (!src) return undefined;
     return Object.prototype.hasOwnProperty.call(src, name) ? src[name] : undefined;
   };
+  var nowSec = Date.now() / 1000;
   var ctx = {
     index: function () { return cur; },
+    /* tampondaki yoklamalarin gercek zamani; simdiki an = bu yoklama */
+    time: function (i) { return i >= snaps.length ? nowSec : (snaps[i] ? snaps[i].ts / 1000 : null); },
+    mem: new Map(),
     seek: function (i, ev, node) {
       var save = cur;
       cur = i;
@@ -5196,6 +5345,112 @@ window.initMaterials = function () {
 };
 
 /* ======================================================================================
+   13c) FORMUL YARDIMI
+   --------------------------------------------------------------------------------------
+   FXDOC her formul fonksiyonunu anlatir. Yeni bir FXFUN eklenince buraya da bir satir
+   eklenmeli: test_help.js FXFUN'daki HER adin burada oldugunu denetler.
+   [grup, imza, aciklama, birim / parametre, ornek]
+   ====================================================================================== */
+window.FXDOC = [
+  ['Matematik', 'sqrt(x)', 'Karekök', 'x ≥ 0', '=sqrt(P1)'],
+  ['Matematik', 'abs(x)', 'Mutlak değer', '', '=abs(P1 - P2)'],
+  ['Matematik', 'sign(x)', 'İşaret: -1, 0 ya da 1', '', '=sign(Q1)'],
+  ['Matematik', 'exp(x)', 'e üzeri x', '', '=exp(0.1*T1)'],
+  ['Matematik', 'ln(x)', 'Doğal logaritma', 'x > 0', '=ln(P1)'],
+  ['Matematik', 'log(x [, taban])', 'Logaritma; taban verilmezse 10', 'x > 0', '=log(P1, 2)'],
+  ['Matematik', 'log10(x)', '10 tabanında logaritma', 'x > 0', '=log10(P1)'],
+  ['Matematik', 'log2(x)', '2 tabanında logaritma', 'x > 0', '=log2(N1)'],
+  ['Matematik', 'pow(x, y)', 'x üzeri y (x^y ile aynı)', '', '=pow(Q1, 2)'],
+  ['Matematik', 'mod(x, y)', 'Bölümden kalan; y = 0 ise boş', '', '=mod(N1, 60)'],
+  ['Matematik', 'hypot(a, b, ...)', 'Karelerin toplamının karekökü', '', '=hypot(Vx, Vy, Vz)'],
+  ['Matematik', 'round(x [, basamak])', 'Yuvarla; basamak 0..10 (varsayılan 0)', '', '=round(P1, 2)'],
+  ['Matematik', 'floor(x)', 'Aşağı yuvarla', '', '=floor(T1)'],
+  ['Matematik', 'ceil(x)', 'Yukarı yuvarla', '', '=ceil(T1)'],
+  ['Matematik', 'trunc(x)', 'Ondalık kısmı at (sıfıra doğru)', '', '=trunc(T1)'],
+  ['Matematik', 'clamp(x, alt, üst)', 'x\'i [alt, üst] aralığına sıkıştır', '', '=clamp(P1, 0, 250)'],
+  ['Matematik', 'deg(x)', 'Radyan → derece', 'x: rad', '=deg(atan2(Vy, Vx))'],
+  ['Matematik', 'rad(x)', 'Derece → radyan', 'x: derece', '=sin(rad(A1))'],
+  ['Trigonometri', 'sin(x)', 'Sinüs', 'x: radyan', '=sin(rad(A1))'],
+  ['Trigonometri', 'cos(x)', 'Kosinüs', 'x: radyan', '=cos(rad(A1))'],
+  ['Trigonometri', 'tan(x)', 'Tanjant', 'x: radyan', '=tan(rad(A1))'],
+  ['Trigonometri', 'asin(x)', 'Ters sinüs; sonuç radyan', '-1 ≤ x ≤ 1', '=deg(asin(R1))'],
+  ['Trigonometri', 'acos(x)', 'Ters kosinüs; sonuç radyan', '-1 ≤ x ≤ 1', '=deg(acos(R1))'],
+  ['Trigonometri', 'atan(x)', 'Ters tanjant; sonuç radyan', '', '=deg(atan(R1))'],
+  ['Trigonometri', 'atan2(y, x)', 'Açı (dört bölge); sonuç radyan', '', '=deg(atan2(Vy, Vx))'],
+  ['İstatistik', 'min(a, b, ...)', 'En küçük (aynı andaki değerler)', '', '=min(T1, T2, T3)'],
+  ['İstatistik', 'max(a, b, ...)', 'En büyük (aynı andaki değerler)', '', '=max(T1, T2, T3)'],
+  ['İstatistik', 'sum(a, b, ...)', 'Toplam', '', '=sum(Q1, Q2)'],
+  ['İstatistik', 'avg(a, b, ...)', 'Ortalama (mean ile aynı)', '', '=avg(T1, T2, T3)'],
+  ['İstatistik', 'mean(a, b, ...)', 'Ortalama (avg ile aynı)', '', '=mean(T1, T2)'],
+  ['Mantık', 'if(koşul, doğruysa, yanlışsa)', 'Koşul 0 değilse 2., 0 ise 3. argüman', 'koşul: < > <= >= == !=', '=if(P1 > 200, 1, 0)'],
+  ['Mantık', 'coalesce(a, b, ...)', 'Boş olmayan ilk değer (yedek sensör)', '', '=coalesce(P1, P1_yedek)'],
+  ['Filtre / zaman', 'ma(x, n)', 'Hareketli ortalama: son n ÖRNEK. Pencere dolana kadar boş', 'n: örnek sayısı (grafikte 1 kova, alarmda 1 yoklama)', '=ma(P1, 10)'],
+  ['Filtre / zaman', 'lpf(x, τ)', 'Alçak geçiren (1. derece RC): gürültüyü yumuşatır. Kesim frekansı 1/(2πτ)', 'τ: saniye', '=lpf(P1, 5)'],
+  ['Filtre / zaman', 'hpf(x, τ)', 'Yüksek geçiren: yavaş kaymayı/ofseti atar, hızlı değişimi gösterir', 'τ: saniye', '=hpf(P1, 30)'],
+  ['Filtre / zaman', 'median(x, n)', 'Ortanca: son n örneğin ortancası; tekil sıçramaları (spike) siler', 'n: örnek sayısı (tek sayı önerilir)', '=median(P1, 5)'],
+  ['Filtre / zaman', 'deriv(x)', 'Değişim hızı (türev)', 'sonuç: x birimi / saniye', '=lpf(deriv(P1), 5) * 60'],
+  ['Soğutucu', 'r1233zde_satTemp(P)', 'R1233zd(E) doyma sıcaklığı (sıvı = buhar). CoolProp tablosu, çevrimdışı', 'P: bar MUTLAK → °C. Aralık 0,01 .. 35,83 bar', '=r1233zde_satTemp(P1 + 1.01325)'],
+  ['Soğutucu', 'r1233zde_satPre(T)', 'R1233zd(E) doyma basıncı', 'T: °C → bar MUTLAK. Aralık -64,1 .. 165,7 °C', '=r1233zde_satPre(T1)'],
+  ['Malzeme', 'AD_dens(x)', 'Yoğunluk; "Malzemeler" penceresindeki tablodan ara değer', 'x: °C → kg/m3', '=SU_dens(T1)'],
+  ['Malzeme', 'AD_cp(x)', 'Özgül ısı', 'x: °C → J/kg·K', '=SU_cp(T1)'],
+  ['Malzeme', 'AD_dvis(x)', 'Dinamik viskozite', 'x: °C → Pa·s', '=SU_dvis(T1)'],
+  ['Malzeme', 'AD_cond(x)', 'Isıl iletkenlik', 'x: °C → W/m·K', '=SU_cond(T1)']
+];
+
+window.HELP_RULES =
+  '<h4>Yazım kuralları</h4><ul class="rules">' +
+  '<li>Formül <code>=</code> ile başlar. Düz ad yazılırsa (<code>P1</code>) kart o InfluxDB alanını izler.</li>' +
+  '<li>İşlemler: <code>+ - * / %</code>, üs <code>^</code> ya da <code>**</code>, parantez. Karşılaştırma ' +
+    '<code>&lt; &gt; &lt;= &gt;= == !=</code> sonucu 1 / 0.</li>' +
+  '<li>Sensör adı doğrudan yazılır: <code>P1</code>. Özel karakterli ad köşeli parantezle: <code>[YAG-SIC]</code>. ' +
+    'Havuzda kartı olmayan ad da kullanılabilir; InfluxDB\'den okunur.</li>' +
+  '<li>Hesap kartları <code>CALC_&lt;AD&gt;</code> adıyla başka formüllerde kullanılır; kart adı değişince her yerde güncellenir.</li>' +
+  '<li>Sabitler: <code>pi</code>, <code>e</code>. Fonksiyon adlarında büyük/küçük harf önemsiz.</li>' +
+  '<li><b>Boş değer:</b> girdilerden biri boşsa (veri yok, aralık dışı, 0\'a bölme) sonuç boştur; ' +
+    '<code>coalesce</code> ve <code>if</code> hariç.</li>' +
+  '<li><b>Birim dönüşümü yapılmaz:</b> fonksiyon hangi birimi istiyorsa o birimde verin ' +
+    '(ör. gösterge basıncı için <code>P1 + 1.01325</code>).</li>' +
+  '<li>Grafikte filtreler yalnızca görünen aralıkta hesaplanır: sol başta yaklaşık 3τ boyunca oturmamış görünebilir.</li>' +
+  '</ul>';
+
+window.renderHelp = function () {
+  var box = document.getElementById('helpBody');
+  if (!box) return;
+  var q = (document.getElementById('helpQ').value || '').trim().toLowerCase();
+  var groups = {}, order = [];
+  window.FXDOC.forEach(function (d) {
+    if (q && (d.join(' ').toLowerCase().indexOf(q) < 0)) return;
+    if (!groups[d[0]]) { groups[d[0]] = []; order.push(d[0]); }
+    groups[d[0]].push(d);
+  });
+  var h = q ? '' : window.HELP_RULES;
+  order.forEach(function (g) {
+    h += '<h4>' + window.esc(g) + '</h4><table>';
+    groups[g].forEach(function (d) {
+      h += '<tr><td class="sig"><code>' + window.esc(d[1]) + '</code></td><td>' + window.esc(d[2]) +
+           '</td><td class="un">' + window.esc(d[3]) + '</td><td class="ex"><code>' + window.esc(d[4]) + '</code></td></tr>';
+    });
+    h += '</table>';
+    if (g === 'Malzeme') {
+      var mats = Object.keys(window.MATERIALS || {});
+      h += '<div class="ex" style="margin-top:4px">AD yerine malzeme adı yazılır. Kayıtlı malzemeler: ' +
+           (mats.length ? mats.map(function (m) { return '<code>' + window.esc(m) + '</code>'; }).join(' ') : 'henüz yok') +
+           '. Tablo aralığı dışında sonuç boştur.</div>';
+    }
+  });
+  if (!order.length) h += '<div class="ex" style="margin-top:12px">"' + window.esc(q) + '" için sonuç yok.</div>';
+  box.innerHTML = h;
+};
+
+window.openHelp = function () {
+  window.renderHelp();
+  document.getElementById('helpMask').style.display = 'flex';
+  var q = document.getElementById('helpQ');
+  if (q) q.focus();
+};
+window.closeHelp = function () { document.getElementById('helpMask').style.display = 'none'; };
+
+/* ======================================================================================
    14) SETTINGS MODAL
    ====================================================================================== */
 window.openSettings = function () {
@@ -5269,9 +5524,15 @@ window.boot = function () {
   window.initPoolReorder();
   document.addEventListener('keydown', function (e) {
     if (e.key !== 'Escape') return;
+    var hm = document.getElementById('helpMask');
+    if (hm && hm.style.display === 'flex') { window.closeHelp(); return; }
     window.CHARTS.forEach(function (C) { if (C && C.fitMode) window.fitSetMode(C, false); });
   });
   window.initMaterials();
+  document.getElementById('helpQ').addEventListener('input', window.renderHelp);
+  document.getElementById('helpMask').addEventListener('click', function (e) {
+    if (e.target === this) window.closeHelp();          /* disariya tik kapatir */
+  });
   document.addEventListener('keydown', function (e) {
     if (e.ctrlKey && e.shiftKey && (e.key === 'M' || e.key === 'm')) {
       e.preventDefault();
@@ -5306,6 +5567,10 @@ window.boot = function () {
 
   fetch('/api/meta').then(function (r) { return r.json(); }).then(function (meta) {
     window.RANGES = meta.ranges || [];
+    window.APP_VERSION = meta.version || 'dev';
+    var av = document.getElementById('appver');
+    if (av) av.textContent = 'v' + window.APP_VERSION;
+    document.title = 'Bench Monitor v' + window.APP_VERSION;
     window.REFRESH = meta.refresh_ms || 1000;
     window.buildLayout();
     return window.migrateLocalPresets();
@@ -5411,6 +5676,7 @@ async def api_meta() -> JSONResponse:
         "ranges": [{"key": r["key"], "label": r["label"], "interval": auto_interval(r["seconds"])} for r in RANGE_TABLE],
         "refresh_ms": CONFIG.get("refresh_ms", 1000),
         "measurement": CONFIG.get("measurement", "telemetry"),
+        "version": APP_VERSION,
     })
 
 
@@ -5891,6 +6157,7 @@ async def api_health() -> JSONResponse:
         others = [await _ping(u) for u in extra]
         body["sources"] = [primary] + others
         body["all_ok"] = all(x.get("ok") for x in body["sources"])
+    body["app_version"] = APP_VERSION          # "version" alani InfluxDB'nin surumu
     return JSONResponse(body)
 
 
@@ -6275,7 +6542,7 @@ if __name__ == "__main__":
         setup_file_logging()
     port = get_port()
     print("=" * 78)
-    print(" TEST BENCH MONITOR  ->  http://0.0.0.0:{0}".format(port))
+    print(" TEST BENCH MONITOR  v{0}  ->  http://0.0.0.0:{1}".format(APP_VERSION, port))
     print(" InfluxDB : {0}  |  db={1}  |  measurement={2}".format(
         CONFIG["influx_url"], CONFIG["db"], CONFIG.get("measurement")))
     print(" Data     : {0}".format(BASE_DIR))

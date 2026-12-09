@@ -396,6 +396,23 @@ run(main.api_bulk_sensors(payload))
 rec = main.state["pool_sensors"][0]
 chk('bulk (preset) uyari esiklerini tasir', rec["wmin"] == 2.0 and rec["wmax"] == 8.0, rec)
 
+print('\n=== 8e) Surum kodu (read_version) ===')
+os.environ["BENCHMONITOR_VERSION"] = "26.12.09.3"
+chk('ortam degiskeni oncelikli', main.read_version() == "26.12.09.3")
+del os.environ["BENCHMONITOR_VERSION"]
+_vf = os.path.join(os.path.dirname(os.path.abspath(main.__file__)), "version.txt")
+_had = os.path.exists(_vf)
+if not _had:
+    chk('version.txt yoksa "dev"', main.read_version() == "dev", main.read_version())
+    with open(_vf, "w", encoding="utf-8") as fh:
+        fh.write("26.12.09.4 \r\n")          # derle.bat'in yazdigi gibi (CRLF)
+    try:
+        chk('version.txt okunur (bosluk/CRLF temizlenir)', main.read_version() == "26.12.09.4", main.read_version())
+    finally:
+        os.remove(_vf)
+r = run(main.api_meta())
+chk('/api/meta surumu doner', "version" in r.content, r.content)
+
 print('\n=== 9) Rota kaydi ===')
 paths = {(m, p) for m, p, _ in main.app.routes}
 for m, p in [('GET', '/api/webhook/sensor'), ('POST', '/api/webhook/sensor'),
