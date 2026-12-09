@@ -1,14 +1,20 @@
 @echo off
 rem ======================================================================================
-rem  Bench Monitor - Windows derleme:  main.py -> dist\BenchMonitor\  -> Output\kur.exe
+rem  Bench Monitor - Windows derleme:  main.py -> dist\BenchMonitor\  -> Output\kur-SURUM.exe
 rem  Gerekenler: Python 3.11 (PATH'te), Inno Setup 6, internet (ilk seferde nssm indirmek icin)
-rem  Kullanim  : derle.bat [surum]      ornek: derle.bat 1.2.0
+rem  Kullanim  : derle.bat [surum]      ornek: derle.bat 26.12.09.1
+rem             Surum verilmezse git gecmisinden hesaplanir (tools\version.py, YY.AA.GG.N);
+rem             git yoksa "0.0.0.0". Ayni numara: exe adi, sitedeki surum, Windows uygulama listesi.
 rem ======================================================================================
 setlocal
 cd /d "%~dp0"
 
 set "VERSION=%~1"
-if "%VERSION%"=="" set "VERSION=1.0.0"
+if "%VERSION%"=="" for /f "usebackq delims=" %%v in (`python tools\version.py 2^>nul`) do set "VERSION=%%v"
+if "%VERSION%"=="" set "VERSION=0.0.0.0"
+echo Surum: %VERSION%
+rem programin icine gomulur: sitede ve /api/meta'da gorunur
+>version.txt echo %VERSION%
 set "NSSM_URL=https://nssm.cc/ci/nssm-2.24-101-g897c7ad.zip"
 set "NSSM_URL2=https://nssm.cc/release/nssm-2.24.zip"
 
@@ -22,6 +28,7 @@ echo [2/4] PyInstaller (onedir, konsolsuz)...
 python -m PyInstaller --noconfirm --clean --onedir --noconsole --name BenchMonitor ^
     --collect-submodules uvicorn ^
     --add-data "vendor;vendor" ^
+    --add-data "version.txt;." ^
     main.py || goto :hata
 
 echo.
@@ -52,7 +59,7 @@ if "%ISCC%"=="" (
 "%ISCC%" /DAppVersion=%VERSION% "packaging\BenchMonitor.iss" || goto :hata
 
 echo.
-echo ==== TAMAM: Output\kur.exe  (surum %VERSION%) ====
+echo ==== TAMAM: Output\kur-%VERSION%.exe ====
 endlocal
 exit /b 0
 
