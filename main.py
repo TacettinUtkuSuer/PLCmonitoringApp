@@ -232,11 +232,19 @@ def canonical_sid(name: str, src: str = "") -> str:
        main'deki sensorler ONEKSIZ ('AKS'); diger baglantilar 'TAKMA.alan'.
        Bilinmeyen kaynak -> ValueError."""
     name = (name or "").strip()
+    if src and src.strip():
+        plc = next((n for n in ADS.nicks() if n.lower() == src.strip().lower()), None)
+        if plc is not None:                                   # ADS: PLC.alias
+            return "{0}.{1}".format(plc, name)
+    else:
+        hit = ADS.lookup(name)
+        if hit is not None:
+            return "{0}.{1}".format(hit[0], hit[1] or name.split(".", 1)[1])
     conn, field = resolve_sid(name)
     if src and src.strip():
         c = conn_by_nick(src)
         if c is None:
-            known = ", ".join(["main"] + [x["nick"] for x in extra_conns() if x["nick"]])
+            known = ", ".join(["main"] + [x["nick"] for x in extra_conns() if x["nick"]] + ADS.nicks())
             raise ValueError("Bilinmeyen kaynak '{0}'. Tanimli: {1}".format(src.strip(), known))
         conn = c
     if conn.get("main"):
@@ -269,6 +277,8 @@ def apply_connections(old: Dict[str, Any], items: List[Dict[str, Any]]) -> Dict[
                 raise ValueError("'{0}' ayrilmis bir addir (main/base her zaman ana baglantiyi gosterir).".format(c["nick"]))
             if c["nick"].lower() in seen:
                 raise ValueError("Takma ad iki kez kullanilmis: {0}".format(c["nick"]))
+            if c["nick"].lower() in [n.lower() for n in ADS.nicks()]:
+                raise ValueError("'{0}' bir ADS PLC'sinin takma adi; baska bir ad secin.".format(c["nick"]))
             seen.add(c["nick"].lower())
         elif not is_main:
             raise ValueError("Ek baglantilarin takma adi zorunludur (satir {0}).".format(i + 1))
@@ -816,6 +826,494 @@ def userfx_payload() -> Dict[str, Any]:
 
 
 # ==========================================================================================
+# 5e) ADS (Beckhoff TwinCAT)  --  SALT OKUMA, RAM'de halka tampon
+# ------------------------------------------------------------------------------------------
+#   ads.json: {"plcs": [{nick, netid, port, ip, rate_ms, window_min}],
+#              "vars": [{plc, alias, symbol}]}
+#   * Her PLC icin TEK baglanti ve TEK okuma iplligi (AdsPoller). Tum degiskenler
+#     read_list_by_name ile (toplu okuma) her rate_ms'de bir okunur.
+#   * Kart kimligi  NICK.alias  (PLC.XYZSD). /api/data ve /api/last bu adlari InfluxDB'ye
+#     gondermez, tampondan cevaplar (GROUP BY time() ile ayni mutlak kova hizasi).
+#   * PLC'ye ASLA yazilmaz: kodda write_* cagrisi yoktur.
+#   * netid "mock" -> pyads olmadan sentetik dalga (testler ve deneme icin).
+#   * pyads yalnizca ADS kullanilinca ve okuma iplliginde yuklenir: kurulu degilse ya da
+#     Windows'ta TcAdsDll.dll (TwinCAT ADS router) yoksa uygulamanin geri kalani etkilenmez.
+# ------------------------------------------------------------------------------------------
+ADS_PATH = os.environ.get("BENCHMONITOR_ADS_FILE") or os.path.join(BASE_DIR, "ads.json")
+ADS_NETID_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){5}$")
+ADS_ALIAS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
+ADS_SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\[\]^,]*$")
+ADS_MAX_SAMPLES = 1000000             # PLC basina tampon ust siniri (degisken basina ~8 MB)
+ADS_STATES = {0: "INVALID", 1: "IDLE", 2: "RESET", 3: "INIT", 4: "START", 5: "RUN", 6: "STOP",
+              7: "SAVECFG", 8: "LOADCFG", 9: "POWERFAILURE", 10: "POWERGOOD", 11: "ERROR",
+              12: "SHUTDOWN", 13: "SUSPEND", 14: "RESUME", 15: "CONFIG", 16: "RECONFIG"}
+_ADS_LOCK = threading.Lock()
+
+
+def _ads_default() -> Dict[str, Any]:
+    return {"plcs": [], "vars": []}
+
+
+def load_ads() -> Dict[str, Any]:
+    try:
+        if os.path.exists(ADS_PATH):
+            with open(ADS_PATH, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            if isinstance(d, dict):
+                return {"plcs": [p for p in (d.get("plcs") or []) if isinstance(p, dict)],
+                        "vars": [v for v in (d.get("vars") or []) if isinstance(v, dict)]}
+    except Exception as exc:
+        print("[ADS] read error:", exc)
+    return _ads_default()
+
+
+def write_ads(data: Dict[str, Any]) -> None:
+    tmp = ADS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, ADS_PATH)
+
+
+def validate_ads(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Ayarlar penceresinden gelen TAM ADS listesini dogrular -> ads.json icerigi.
+       Takma adlar InfluxDB baglantilariyla da cakismamali."""
+    influx = {c["nick"].lower() for c in all_conns() if c["nick"]}
+    plcs, seen = [], {}
+    for i, p in enumerate((raw or {}).get("plcs") or []):
+        nick = str(p.get("nick") or "").strip()
+        label = nick or "#{0}".format(i + 1)
+        if not NICK_RE.match(nick):
+            raise ValueError("PLC takma adi gecersiz '{0}': harfle baslar, A-Z a-z 0-9 _ (en fazla 24).".format(nick))
+        low = nick.lower()
+        if low in RESERVED_NICKS:
+            raise ValueError("'{0}' ayrilmis bir addir.".format(nick))
+        if low in influx:
+            raise ValueError("'{0}' bir InfluxDB baglantisinin takma adi; baska bir ad secin.".format(nick))
+        if low in seen:
+            raise ValueError("PLC takma adi iki kez kullanilmis: {0}".format(nick))
+        netid = str(p.get("netid") or "").strip()
+        if netid.lower() != "mock" and not ADS_NETID_RE.match(netid):
+            raise ValueError("{0}: AMS NetID 6 sayidan olusur (ornek 169.254.108.133.1.1).".format(label))
+        try:
+            port = int(p.get("port") or 851)
+            rate = int(p.get("rate_ms") or 100)
+            window = int(p.get("window_min") or 120)
+        except (TypeError, ValueError):
+            raise ValueError("{0}: port / periyot / pencere sayi olmali.".format(label))
+        if not 1 <= port <= 65535:
+            raise ValueError("{0}: port 1..65535 (TwinCAT 3: 851, 852 ...; TwinCAT 2: 801).".format(label))
+        if not 20 <= rate <= 60000:
+            raise ValueError("{0}: okuma periyodu 20..60000 ms.".format(label))
+        if not 1 <= window <= 1440:
+            raise ValueError("{0}: tampon penceresi 1..1440 dakika.".format(label))
+        ip = str(p.get("ip") or "").strip()
+        if ip and not re.match(r"^[A-Za-z0-9.\-:]+$", ip):
+            raise ValueError("{0}: IP adresi gecersiz.".format(label))
+        seen[low] = nick
+        plcs.append({"nick": nick, "netid": netid, "port": port, "ip": ip, "rate_ms": rate, "window_min": window})
+    out_vars, keys = [], set()
+    for i, v in enumerate((raw or {}).get("vars") or []):
+        plc = str(v.get("plc") or "").strip()
+        alias = str(v.get("alias") or "").strip()
+        symbol = str(v.get("symbol") or "").strip()
+        if not alias and not symbol:
+            continue                                  # bos satir
+        if plc.lower() not in seen:
+            raise ValueError("Degisken {0}: PLC '{1}' tanimli degil.".format(alias or i + 1, plc))
+        if not ADS_ALIAS_RE.match(alias):
+            raise ValueError("Degisken adi gecersiz '{0}': harf ya da _ ile baslar, A-Z a-z 0-9 _ (en fazla 32).".format(alias))
+        if not symbol or not ADS_SYMBOL_RE.match(symbol):
+            raise ValueError("{0}: ADS sembol yolu gecersiz '{1}' (ornek MAIN.fTemp, GVL.aDizi[3]).".format(alias, symbol))
+        key = (plc.lower(), alias.lower())
+        if key in keys:
+            raise ValueError("{0}.{1} iki kez tanimlanmis.".format(seen[plc.lower()], alias))
+        keys.add(key)
+        out_vars.append({"plc": seen[plc.lower()], "alias": alias, "symbol": symbol})
+    return {"plcs": plcs, "vars": out_vars}
+
+
+def ads_hint(err: str) -> str:
+    """Hata metni -> Turkce cozum onerisi."""
+    e = (err or "").lower()
+    code = None
+    m = re.search(r"\((\d+)\)", err or "")
+    if m:
+        code = int(m.group(1))
+    if "pyads" in e and ("no module" in e or "import" in e):
+        return "pyads kurulu degil: pip install pyads (kurulum paketi bunu icerir)."
+    if "tcadsdll" in e or "could not find module" in e or "winerror 126" in e:
+        return ("TcAdsDll.dll bulunamadi: bu PC'ye TwinCAT ADS router kurulmali "
+                "(TwinCAT 3 XAR/XAE ya da 'TwinCAT ADS' / TC1000 kurulumu).")
+    if code in (6, 7):
+        return ("Hedef bulunamadi (ADS {0}): PLC'de bu PC icin ROUTE eklenmeli "
+                "(TwinCAT > Router > Edit Routes) ve AMS NetID / port dogru olmali.").format(code)
+    if code == 1808:
+        return "Sembol bulunamadi (1808): tam yolu yazin, ornek MAIN.fTemp ya da GVL.bStart (buyuk/kucuk harf ve nokta onemli)."
+    if code == 1861 or "timeout" in e or "timed out" in e:
+        return "Zaman asimi: PLC kapali, ag yok ya da guvenlik duvari TCP 48898 portunu engelliyor."
+    if code in (1792, 1793, 1794):
+        return "Port/aygit hazir degil: port numarasini kontrol edin (TwinCAT 3 PLC1 = 851, PLC2 = 852; TwinCAT 2 = 801)."
+    if code == 1798 or code == 1797:
+        return "Port acilamadi / gecersiz grup: dogru PLC runtime portu mu? (851/852/801)"
+    return ""
+
+
+class AdsRing(object):
+    """Sabit kapasiteli halka tampon: ortak zaman dizisi + degisken basina deger dizisi
+       (array('d'): ornek basina 8 bayt; 2 saat x 100 ms = 72 000 ornek ~ 0,6 MB/degisken)."""
+
+    def __init__(self, capacity: int, aliases: List[str]) -> None:
+        from array import array
+        self.cap = max(10, int(capacity))
+        self.t = array("d", [0.0]) * self.cap
+        self.v = {a: array("d", [float("nan")]) * self.cap for a in aliases}
+        self.head = 0          # bir sonraki yazma yeri
+        self.n = 0
+        self.lock = threading.Lock()
+
+    def append(self, ts: float, vals: Dict[str, Optional[float]]) -> None:
+        nan = float("nan")
+        with self.lock:
+            i = self.head
+            self.t[i] = ts
+            for a, arr in self.v.items():
+                x = vals.get(a)
+                arr[i] = nan if x is None else x
+            self.head = (i + 1) % self.cap
+            if self.n < self.cap:
+                self.n += 1
+
+    def _idx(self, k: int) -> int:
+        """k = 0 en eski ornek"""
+        return (self.head - self.n + k) % self.cap
+
+    def last(self, alias: str) -> Tuple[Optional[float], Optional[float]]:
+        with self.lock:
+            arr = self.v.get(alias)
+            if arr is None or not self.n:
+                return None, None
+            i = (self.head - 1) % self.cap
+            x = arr[i]
+            return self.t[i], (None if x != x else x)
+
+    def bucketed(self, alias: str, t0: float, ivl: float) -> List[Tuple[float, Optional[float]]]:
+        """t > t0 orneklerini ivl saniyelik mutlak kovalara boler; kovanin SON degeri
+           (InfluxQL last() + GROUP BY time() ile ayni)."""
+        out: List[Tuple[float, Optional[float]]] = []
+        with self.lock:
+            arr = self.v.get(alias)
+            if arr is None or not self.n:
+                return out
+            lo, hi = 0, self.n                        # ilk t > t0 (zaman artan) -> ikili arama
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if self.t[self._idx(mid)] > t0:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            cur_b, cur_v = None, None
+            for k in range(lo, self.n):
+                i = self._idx(k)
+                x = arr[i]
+                if x != x:
+                    continue
+                b = math.floor(self.t[i] / ivl) * ivl
+                if cur_b is not None and b != cur_b:
+                    out.append((cur_b, cur_v))
+                cur_b, cur_v = b, x
+            if cur_b is not None:
+                out.append((cur_b, cur_v))
+        return out
+
+
+def _ads_err(exc: BaseException) -> str:
+    """'ADSError: ADSError: ...' gibi cift onekleri onler."""
+    txt = str(exc).strip()
+    name = type(exc).__name__
+    return txt if txt.startswith(name) else "{0}: {1}".format(name, txt)
+
+
+def _ads_num(x: Any) -> Optional[float]:
+    if isinstance(x, bool):
+        return 1.0 if x else 0.0
+    if isinstance(x, (int, float)):
+        f = float(x)
+        return f if math.isfinite(f) else None
+    return None
+
+
+class AdsPoller(threading.Thread):
+    """Bir PLC: baglan -> toplu oku (rate_ms) -> tampona yaz. Hata olursa kapat ve
+       1, 2, 4, 8, 10, 10 ... sn bekleyerek yeniden dene. YAZMA YOK."""
+
+    def __init__(self, plc: Dict[str, Any], variables: List[Dict[str, Any]]) -> None:
+        super().__init__(name="ads-" + plc["nick"], daemon=True)
+        self.plc = dict(plc)
+        self.vars = list(variables)                     # [{alias, symbol}]
+        cap = min(ADS_MAX_SAMPLES, int(plc["window_min"] * 60000 / plc["rate_ms"]) + 1)
+        self.ring = AdsRing(cap, [v["alias"] for v in self.vars])
+        self.stop_ev = threading.Event()
+        self.io_lock = threading.Lock()                 # tek baglanti: okuma ve Test sirayla
+        self.conn: Any = None
+        self.mock = str(plc["netid"]).lower() == "mock"
+        self.status: Dict[str, Any] = {"connected": False, "state": None, "state_name": "", "error": "",
+                                       "hint": "", "reads": 0, "fails": 0, "since": None,
+                                       "last_ts": None, "rate_ms_actual": None, "bad": {}}
+        self.bad: Dict[str, str] = {}                   # symbol -> hata (toplu okumadan cikarilir)
+        self._bad_retry = 0.0
+
+    def sig(self) -> str:
+        return json.dumps([self.plc, self.vars], sort_keys=True)
+
+    # ------------------------------------------------------------------ baglanti
+    def _open(self) -> None:
+        if self.mock:
+            self.conn = "mock"
+            return
+        import pyads                                    # noqa: lazy -- yalnizca ADS kullanilinca
+        c = pyads.Connection(self.plc["netid"], int(self.plc["port"]), self.plc["ip"] or None)
+        c.open()
+        self.conn = c
+
+    def _close(self) -> None:
+        c, self.conn = self.conn, None
+        if c is not None and c != "mock":
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def _state(self) -> Tuple[int, int]:
+        if self.mock:
+            return 5, 0
+        st = self.conn.read_state()
+        return (int(st[0]), int(st[1])) if st else (0, 0)
+
+    def _mock_read(self, symbols: List[str]) -> Dict[str, Any]:
+        t = time.time()
+        out: Dict[str, Any] = {}
+        for s in symbols:
+            if "YOK" in s.upper():
+                raise RuntimeError("ADSError: symbol not found (1808). " + s)
+            h = (sum(ord(ch) for ch in s) % 97) / 97.0
+            out[s] = round(50 + 40 * math.sin(t / (3 + 7 * h) + h * 6.28), 4)
+        return out
+
+    def _read(self, symbols: List[str]) -> Dict[str, Any]:
+        if self.mock:
+            return self._mock_read(symbols)
+        return self.conn.read_list_by_name(symbols)
+
+    def _probe(self, symbol: str) -> Optional[str]:
+        """Tek sembolu dene; hata metni ya da None."""
+        try:
+            self._read([symbol])
+            return None
+        except Exception as exc:
+            return _ads_err(exc)
+
+    def read_symbols(self, symbols: List[str]) -> Dict[str, Any]:
+        """Test icin: baglantiyi okuma iplligiyle paylasir (ayni anda tek istek)."""
+        with self.io_lock:
+            if self.conn is None:
+                raise RuntimeError("Baglanti yok: " + (self.status.get("error") or "baglaniliyor"))
+            out: Dict[str, Any] = {}
+            for s in symbols:
+                try:
+                    if self.mock:
+                        v = self._mock_read([s])[s]
+                        out[s] = {"ok": True, "value": v, "type": "LREAL"}
+                    else:
+                        sym = self.conn.get_symbol(s)
+                        v = sym.read()
+                        out[s] = {"ok": True, "value": v if _ads_num(v) is not None else str(v)[:80],
+                                  "type": str(getattr(sym, "symbol_type", "") or "")}
+                except Exception as exc:
+                    msg = _ads_err(exc)
+                    out[s] = {"ok": False, "error": msg, "hint": ads_hint(msg)}
+            return out
+
+    # ------------------------------------------------------------------ dongu
+    def run(self) -> None:
+        backoff = 1.0
+        rate = self.plc["rate_ms"] / 1000.0
+        by_sym = {v["symbol"]: v["alias"] for v in self.vars}
+        while not self.stop_ev.is_set():
+            try:
+                with self.io_lock:
+                    self._open()
+                    st = self._state()
+                self.status.update(connected=True, state=st[0], state_name=ADS_STATES.get(st[0], str(st[0])),
+                                   error="", hint="", since=time.time())
+                backoff = 1.0
+                nxt = time.time()
+                last_state = time.time()
+                prev_ts = None
+                while not self.stop_ev.is_set():
+                    good = [s for s in by_sym if s not in self.bad]
+                    now = time.time()
+                    if self.bad and now >= self._bad_retry:      # hatali semboller 30 sn'de bir yeniden denenir
+                        with self.io_lock:
+                            for s in list(self.bad):
+                                if self._probe(s) is None:
+                                    del self.bad[s]
+                        self._bad_retry = now + 30
+                        good = [s for s in by_sym if s not in self.bad]
+                    vals: Dict[str, Optional[float]] = {}
+                    if good:
+                        try:
+                            with self.io_lock:
+                                raw = self._read(good)
+                        except Exception as exc:
+                            msg = str(exc)
+                            if "1808" not in msg:
+                                raise
+                            with self.io_lock:                  # hangi sembol? tek tek bul
+                                for s in good:
+                                    e = self._probe(s)
+                                    if e:
+                                        self.bad[s] = e
+                            self._bad_retry = time.time() + 30
+                            continue
+                        for s, x in (raw or {}).items():
+                            a = by_sym.get(s)
+                            if a is not None:
+                                vals[a] = _ads_num(x)
+                    ts = time.time()
+                    self.ring.append(ts, vals)
+                    self.status["reads"] += 1
+                    self.status["last_ts"] = ts
+                    if prev_ts is not None:
+                        dt = (ts - prev_ts) * 1000.0
+                        old = self.status["rate_ms_actual"]
+                        self.status["rate_ms_actual"] = round(dt if old is None else old * 0.9 + dt * 0.1, 1)
+                    prev_ts = ts
+                    self.status["bad"] = {s: {"error": e, "hint": ads_hint(e)} for s, e in self.bad.items()}
+                    if ts - last_state > 2.0:
+                        with self.io_lock:
+                            st = self._state()
+                        self.status.update(state=st[0], state_name=ADS_STATES.get(st[0], str(st[0])))
+                        last_state = ts
+                    nxt += rate
+                    delay = nxt - time.time()
+                    if delay < 0:                               # geride kaldiysak yetismeye calisma
+                        nxt = time.time()
+                        delay = 0
+                    self.stop_ev.wait(delay)
+            except Exception as exc:
+                msg = _ads_err(exc)
+                self.status.update(connected=False, error=msg, hint=ads_hint(msg), since=None)
+                self.status["fails"] += 1
+                with self.io_lock:
+                    self._close()
+                self.stop_ev.wait(backoff)
+                backoff = min(10.0, backoff * 2)
+        with self.io_lock:
+            self._close()
+        self.status["connected"] = False
+
+
+class AdsManager(object):
+    def __init__(self) -> None:
+        self.pollers: Dict[str, AdsPoller] = {}         # nick.lower() -> poller
+        self.cfg: Dict[str, Any] = _ads_default()
+        self.lock = threading.Lock()
+
+    def apply(self, cfg: Dict[str, Any]) -> None:
+        """Yeni yapilandirma: degismeyen PLC'lerin iplligine (ve tamponuna) dokunulmaz."""
+        with self.lock:
+            self.cfg = cfg
+            want: Dict[str, AdsPoller] = {}
+            for p in cfg.get("plcs") or []:
+                vs = [{"alias": v["alias"], "symbol": v["symbol"]} for v in cfg.get("vars") or []
+                      if v["plc"].lower() == p["nick"].lower()]
+                cand = AdsPoller(p, vs)
+                old = self.pollers.get(p["nick"].lower())
+                if old is not None and old.sig() == cand.sig() and old.is_alive():
+                    want[p["nick"].lower()] = old
+                else:
+                    want[p["nick"].lower()] = cand
+            for k, old in self.pollers.items():
+                if want.get(k) is not old:
+                    old.stop_ev.set()
+            for k, pl in want.items():
+                if not pl.is_alive() and not pl.stop_ev.is_set():
+                    pl.start()
+            self.pollers = want
+
+    def stop_all(self) -> None:
+        with self.lock:
+            for p in self.pollers.values():
+                p.stop_ev.set()
+            self.pollers = {}
+
+    def nicks(self) -> List[str]:
+        return [p["nick"] for p in self.cfg.get("plcs") or []]
+
+    def lookup(self, sid: str) -> Optional[Tuple[str, Optional[str]]]:
+        """'PLC.XYZSD' -> (PLC, XYZSD) ; takma ad ADS'e aitse ama degisken tanimsizsa (PLC, None).
+           ADS'e ait degilse None."""
+        if "." not in (sid or ""):
+            return None
+        head, rest = sid.split(".", 1)
+        nick = next((n for n in self.nicks() if n.lower() == head.lower()), None)
+        if nick is None:
+            return None
+        alias = next((v["alias"] for v in self.cfg.get("vars") or []
+                      if v["plc"].lower() == nick.lower() and v["alias"].lower() == rest.lower()), None)
+        return nick, alias
+
+    def poller(self, nick: str) -> Optional[AdsPoller]:
+        return self.pollers.get((nick or "").lower())
+
+    def bucketed(self, sid: str, t0: float, ivl: float) -> List[Tuple[float, Optional[float]]]:
+        hit = self.lookup(sid)
+        pl = self.poller(hit[0]) if hit and hit[1] else None
+        return pl.ring.bucketed(hit[1], t0, ivl) if pl else []
+
+    def last(self, sid: str) -> Optional[float]:
+        hit = self.lookup(sid)
+        pl = self.poller(hit[0]) if hit and hit[1] else None
+        if pl is None:
+            return None
+        ts, v = pl.ring.last(hit[1])
+        stale = max(10.0, 50 * pl.plc["rate_ms"] / 1000.0)
+        if ts is None or time.time() - ts > stale:
+            return None                                  # baglanti koptu: eski degeri gosterme
+        return v
+
+    def status(self) -> Dict[str, Any]:
+        out = []
+        for p in self.cfg.get("plcs") or []:
+            pl = self.poller(p["nick"])
+            st = dict(pl.status) if pl else {"connected": False, "error": "calismiyor"}
+            st["nick"] = p["nick"]
+            st["mock"] = str(p["netid"]).lower() == "mock"
+            st["samples"] = pl.ring.n if pl else 0
+            st["capacity"] = pl.ring.cap if pl else 0
+            vals = {}
+            if pl:
+                for v in pl.vars:
+                    ts, x = pl.ring.last(v["alias"])
+                    vals[v["alias"]] = x
+            st["values"] = vals
+            out.append(st)
+        return {"plcs": out}
+
+
+ADS = AdsManager()
+try:
+    ADS.apply(validate_ads(load_ads()))
+except Exception as _exc:                   # bozuk ads.json uygulamayi durdurmasin
+    print("[ADS] yapilandirma yuklenemedi:", _exc)
+
+
+def ads_payload() -> Dict[str, Any]:
+    return {"type": "ads", "nicks": ADS.nicks(),
+            "vars": [p["plc"] + "." + p["alias"] for p in ADS.cfg.get("vars") or []]}
+
+
+# ==========================================================================================
 # 6) WEBSOCKET HUB  (reactive pool -> all connected screens, no F5)
 # ==========================================================================================
 
@@ -1153,6 +1651,22 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
   color:var(--txt);border:1px solid var(--line);border-radius:3px;padding:6px;box-sizing:border-box}
 #matModal .units td:nth-child(2){font-weight:700;color:var(--warn)}
 #matMsg{min-height:16px;margin-top:6px}
+#adsMask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:900;align-items:center;justify-content:center}
+#adsModal{background:var(--panel);border:1px solid var(--line);border-radius:6px;width:1100px;max-width:97vw;
+  max-height:92vh;overflow:auto;padding:16px;font-size:12px}
+#adsModal h3{margin:0 0 8px;font-size:14px}
+#adsModal h4{margin:14px 0 6px;font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.5px}
+#adsModal .cnote{color:var(--dim);line-height:1.5}
+#adsModal code{background:#0f131c;padding:0 4px;border-radius:3px;color:var(--accent)}
+#adsModal table{border-collapse:collapse;width:100%}
+#adsModal th{color:var(--dim);font-weight:600;text-align:left;padding:3px 4px;font-size:11px}
+#adsModal td{padding:2px 4px;vertical-align:middle}
+#adsModal td input,#adsModal td select{width:100%;box-sizing:border-box;padding:4px 5px;font-family:Consolas,monospace}
+#adsModal td.ast,#adsModal td.aval{font-family:Consolas,monospace;white-space:nowrap;min-width:120px}
+#adsModal td.aact{white-space:nowrap;width:1%}
+#adsModal .aok{color:var(--ok)}#adsModal .abad{color:var(--bad)}#adsModal .awarn{color:var(--warn)}#adsModal .adim{color:var(--dim)}
+#adsHint{color:var(--warn);min-height:16px;margin-top:8px;white-space:pre-wrap}
+#adsMsg{min-height:16px;margin-top:6px}#adsMsg.ok{color:var(--ok)}#adsMsg.bad{color:var(--bad)}
 #ufxMask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:900;align-items:center;justify-content:center}
 #ufxModal{background:var(--panel);border:1px solid var(--line);border-radius:6px;width:980px;max-width:96vw;
   height:86vh;max-height:92vh;display:flex;flex-direction:column;font-size:12px}
@@ -1227,6 +1741,8 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
   <div class="sep"></div>
   <span id="dbstat"><span id="dbdot"></span><span id="dbtxt">baglanti bekleniyor</span></span>
   <div class="sep"></div>
+  <button class="btn" id="adsBtn" onclick="window.openAds()"
+          title="Beckhoff TwinCAT ADS: PLC degiskenlerini dogrudan oku (salt okuma)">&#9638; ADS</button>
   <button class="btn" id="ufxBtn" onclick="window.openUfx()"
           title="Kendi fonksiyonlarin ve sabitlerin: f(x, y) = ... bir kez tanimla, her formulde kullan">&#402; Formuller</button>
   <button class="btn" onclick="window.openHelp()" title="Formul fonksiyonlari: ne yapar, ne alir, hangi birimde">? Yardim</button>
@@ -1281,6 +1797,38 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
       <button class="btn" onclick="window.closeHelp()">Kapat</button>
     </div>
     <div id="helpBody"></div>
+  </div>
+</div>
+
+<!-- ================= ADS MODAL ================= -->
+<div id="adsMask">
+  <div id="adsModal">
+    <h3>&#9638; ADS &mdash; Beckhoff TwinCAT (salt okuma)</h3>
+    <div class="cnote">Sunucu her PLC'yi belirtilen periyotta <b>toplu</b> okur ve son <b>pencere</b> kadar veriyi RAM'de tutar
+      (yeniden baslatinca bu gecmis silinir; InfluxDB'ye yazilmaz). Degisken kartlari <code>PLC.XYZSD</code> adiyla grafikte ve
+      formulde kullanilir. <b>PLC'ye hicbir sey yazilmaz.</b><br>
+      TwinCAT 3 PLC1 portu <code>851</code> (PLC2 <code>852</code>), TwinCAT 2 <code>801</code>. Bu PC'de TwinCAT ADS router
+      (TcAdsDll) kurulu olmali ve PLC'de bu PC icin <b>route</b> eklenmeli. Deneme icin AMS NetID yerine <code>mock</code> yazin.</div>
+
+    <h4>PLC baglantilari</h4>
+    <table><thead><tr><th>Takma ad</th><th>AMS NetID</th><th style="width:80px">Port</th><th>IP (istege bagli)</th>
+      <th style="width:90px">Periyot ms</th><th style="width:90px">Pencere dk</th><th>Durum</th><th></th></tr></thead>
+      <tbody id="adsPlcBody"></tbody></table>
+    <datalist id="adsPorts"><option value="851"><option value="852"><option value="853"><option value="801"></datalist>
+    <button class="btn sm" id="adsAddPlc" onclick="window.adsPlcRow({})">+ PLC</button>
+
+    <h4>Degiskenler</h4>
+    <table><thead><tr><th style="width:130px">PLC</th><th style="width:170px">Ad (kartta PLC.AD)</th>
+      <th>ADS sembolu (tam yol)</th><th>Son deger</th><th></th></tr></thead>
+      <tbody id="adsVarBody"></tbody></table>
+    <button class="btn sm" id="adsAddVar" onclick="window.adsVarRow({})">+ Degisken</button>
+
+    <div id="adsHint"></div>
+    <div id="adsMsg"></div>
+    <div class="mfoot">
+      <button class="btn" onclick="window.closeAds()">Kapat</button>
+      <button class="btn" id="adsSave" onclick="window.adsSave()">Kaydet</button>
+    </div>
   </div>
 </div>
 
@@ -2375,6 +2923,7 @@ window.nameCheck = function (card, names) {
           var r = j.names[n];
           if (r.exists !== false) return;
           var alt = (r.found_in || []).map(function (src) { return src === 'main' ? r.field : src + '.' + r.field; });
+          if (r.kind === 'ads') { warn.push(n + ': ADS ' + r.source + ' icin tanimli degil (ADS penceresinden ekleyin)'); return; }
           warn.push(n + ': ' + r.source + ' baglantisinda yok' +
                     (alt.length ? ' -- ' + alt.join(' / ') + ' yazin' : ''));
         });
@@ -4834,6 +5383,7 @@ window.connectWS = function () {
     else if (msg.type === 'materials') window.applyMaterials(msg.materials || {});
     else if (msg.type === 'config') window.loadConns();
     else if (msg.type === 'userfx') window.applyUserFx(msg);
+    else if (msg.type === 'ads') window.applyAdsInfo(msg);
     else if (msg.type === 'presets') {
       window.PRESETS = msg.names || [];
       var sel = document.getElementById('presetSel');
@@ -6308,6 +6858,291 @@ window.initUfx = function () {
 };
 
 /* ======================================================================================
+   13b-3) ADS (Beckhoff TwinCAT) PENCERESI  --  SALT OKUMA
+   --------------------------------------------------------------------------------------
+   PLC'ler ve degiskenler sunucuda (ads.json). Sunucu her PLC'yi rate_ms'de bir toplu
+   okur ve RAM'de tutar; kartlar NICK.alias adiyla (PLC.XYZSD) grafikte ve formulde
+   kullanilir. Bu pencere yalnizca yapilandirma + canli durum gosterir. YAZMA YOK.
+   ====================================================================================== */
+window.ADSINFO = { nicks: [], vars: [] };      /* WS 'ads' -> kart etiketleri ve ad kontrolu */
+window.ADS_TIMER = null;
+
+window.applyAdsInfo = function (msg) {
+  window.ADSINFO = { nicks: (msg && msg.nicks) || [], vars: (msg && msg.vars) || [] };
+  window.FXCACHE = {};
+  if (window.CHARTS && window.CHARTS.length) window.renderPool(true);
+};
+
+window.adsMsg = function (txt, cls) {
+  var m = document.getElementById('adsMsg');
+  m.textContent = txt || '';
+  m.className = cls || '';
+};
+
+window.adsPlcRow = function (p) {
+  p = p || {};
+  var tr = document.createElement('tr');
+  tr.className = 'aplc';
+  tr.innerHTML =
+    '<td><input class="anick" type="text" maxlength="24" spellcheck="false" placeholder="PLC"></td>' +
+    '<td><input class="anetid" type="text" spellcheck="false" placeholder="169.254.108.133.1.1"></td>' +
+    '<td><input class="aport" type="number" min="1" max="65535" list="adsPorts" placeholder="851"></td>' +
+    '<td><input class="aip" type="text" spellcheck="false" placeholder="(bos: router)"></td>' +
+    '<td><input class="arate" type="number" min="20" max="60000" step="10" placeholder="100"></td>' +
+    '<td><input class="awin" type="number" min="1" max="1440" placeholder="120"></td>' +
+    '<td class="ast">&mdash;</td>' +
+    '<td class="aact"><button class="btn sm atest" title="Baglan, PLC durumunu ve bu PLC\'nin sembollerini oku (yazmaz)">Test</button> ' +
+    '<button class="btn sm adel" title="Sil">&#10005;</button></td>';
+  tr.querySelector('.anick').value = p.nick || '';
+  tr.querySelector('.anetid').value = p.netid || '';
+  tr.querySelector('.aport').value = p.port || 851;
+  tr.querySelector('.aip').value = p.ip || '';
+  tr.querySelector('.arate').value = p.rate_ms || 100;
+  tr.querySelector('.awin').value = p.window_min || 120;
+  tr.querySelector('.adel').onclick = function () { tr.remove(); window.adsSyncPlcSelects(); };
+  tr.querySelector('.atest').onclick = function () { window.adsTestPlc(tr); };
+  tr.querySelector('.anick').addEventListener('input', window.adsSyncPlcSelects);
+  document.getElementById('adsPlcBody').appendChild(tr);
+  return tr;
+};
+
+window.adsVarRow = function (v) {
+  v = v || {};
+  var tr = document.createElement('tr');
+  tr.className = 'avar';
+  tr.innerHTML =
+    '<td><select class="aplcsel"></select></td>' +
+    '<td><input class="aalias" type="text" maxlength="32" spellcheck="false" placeholder="XYZSD"></td>' +
+    '<td><input class="asym" type="text" spellcheck="false" placeholder="MAIN.fTemp"></td>' +
+    '<td class="aval">&mdash;</td>' +
+    '<td class="aact"><button class="btn sm atest" title="Bu sembolu oku (yazmaz)">Test</button> ' +
+    '<button class="btn sm aadd" title="Kaydedilmis degiskeni sol panele kart olarak ekle">+ Kart</button> ' +
+    '<button class="btn sm adel" title="Sil">&#10005;</button></td>';
+  tr.querySelector('.aalias').value = v.alias || '';
+  tr.querySelector('.asym').value = v.symbol || '';
+  tr._plc = v.plc || '';
+  tr.querySelector('.adel').onclick = function () { tr.remove(); };
+  tr.querySelector('.atest').onclick = function () { window.adsTestVar(tr); };
+  tr.querySelector('.aadd').onclick = function () { window.adsAddCard(tr); };
+  document.getElementById('adsVarBody').appendChild(tr);
+  window.adsSyncPlcSelects();
+  return tr;
+};
+
+window.adsPlcNicks = function () {
+  return Array.prototype.map.call(document.querySelectorAll('#adsPlcBody .anick'), function (i) {
+    return i.value.trim();
+  }).filter(Boolean);
+};
+
+window.adsSyncPlcSelects = function () {
+  var nicks = window.adsPlcNicks();
+  document.querySelectorAll('#adsVarBody .avar').forEach(function (tr) {
+    var sel = tr.querySelector('.aplcsel');
+    var cur = sel.value || tr._plc || nicks[0] || '';
+    sel.innerHTML = nicks.map(function (n) { return '<option>' + window.esc(n) + '</option>'; }).join('') +
+      (cur && nicks.indexOf(cur) < 0 ? '<option>' + window.esc(cur) + '</option>' : '');
+    sel.value = cur;
+    tr._plc = cur;
+  });
+};
+
+window.adsReadPlc = function (tr) {
+  return { nick: tr.querySelector('.anick').value.trim(), netid: tr.querySelector('.anetid').value.trim(),
+           port: Number(tr.querySelector('.aport').value) || 851, ip: tr.querySelector('.aip').value.trim(),
+           rate_ms: Number(tr.querySelector('.arate').value) || 100,
+           window_min: Number(tr.querySelector('.awin').value) || 120 };
+};
+window.adsReadVar = function (tr) {
+  return { plc: tr.querySelector('.aplcsel').value, alias: tr.querySelector('.aalias').value.trim(),
+           symbol: tr.querySelector('.asym').value.trim() };
+};
+window.adsCollect = function () {
+  return { plcs: Array.prototype.map.call(document.querySelectorAll('#adsPlcBody .aplc'), window.adsReadPlc),
+           vars: Array.prototype.map.call(document.querySelectorAll('#adsVarBody .avar'), window.adsReadVar) };
+};
+
+window.adsFill = function (j) {
+  document.getElementById('adsPlcBody').innerHTML = '';
+  document.getElementById('adsVarBody').innerHTML = '';
+  (j.plcs || []).forEach(window.adsPlcRow);
+  (j.vars || []).forEach(window.adsVarRow);
+  window.ADS_SAVED = JSON.stringify({ plcs: j.plcs || [], vars: j.vars || [] });
+  window.adsPaint(j.status || []);
+};
+
+window.adsFmt = function (v) {
+  if (v == null) return '\u2014';
+  return typeof v === 'number' ? window.fxNum(v) : String(v);
+};
+
+/* Kayitli yapilandirmanin canli durumu (saniyede bir) */
+window.adsPaint = function (plcs) {
+  var byNick = {};
+  (plcs || []).forEach(function (s) { byNick[s.nick.toLowerCase()] = s; });
+  document.querySelectorAll('#adsPlcBody .aplc').forEach(function (tr) {
+    if (tr._tested && Date.now() - tr._tested < 8000) return;      /* Test sonucu bir sure kalsin */
+    var s = byNick[tr.querySelector('.anick').value.trim().toLowerCase()];
+    var td = tr.querySelector('.ast');
+    if (!s) { td.innerHTML = '<span class="adim">kaydedilmedi</span>'; td.title = ''; return; }
+    if (s.connected) {
+      td.innerHTML = '<span class="' + (s.state === 5 ? 'aok' : 'awarn') + '">&#9679; ' + window.esc(s.state_name || '?') +
+        '</span> <span class="adim">' + (s.rate_ms_actual != null ? s.rate_ms_actual + ' ms' : '') +
+        (s.mock ? ' (deneme)' : '') + '</span>';
+      td.title = s.samples + ' / ' + s.capacity + ' ornek RAM\'de';
+    } else {
+      td.innerHTML = '<span class="abad">&#9679; baglanti yok</span>';
+      td.title = (s.error || '') + (s.hint ? '\n\n' + s.hint : '');
+    }
+  });
+  document.querySelectorAll('#adsVarBody .avar').forEach(function (tr) {
+    if (tr._tested && Date.now() - tr._tested < 8000) return;
+    var d = window.adsReadVar(tr), s = byNick[(d.plc || '').toLowerCase()];
+    var td = tr.querySelector('.aval');
+    if (!s || !s.values || !(d.alias in s.values)) { td.innerHTML = '<span class="adim">&mdash;</span>'; td.title = ''; return; }
+    var bad = (s.bad || {})[d.symbol];
+    if (bad) {
+      td.innerHTML = '<span class="abad">hata</span>';
+      td.title = bad.error + (bad.hint ? '\n\n' + bad.hint : '');
+    } else {
+      td.textContent = window.adsFmt(s.values[d.alias]);
+      td.title = '';
+    }
+  });
+  var err = (plcs || []).filter(function (s) { return !s.connected && s.error; })[0];
+  document.getElementById('adsHint').textContent = err ? (err.nick + ': ' + err.error + (err.hint ? '  \u2192  ' + err.hint : '')) : '';
+};
+
+window.adsPoll = function () {
+  fetch('/api/ads/status').then(function (r) { return r.json(); })
+    .then(function (j) { window.adsPaint(j.plcs || []); }).catch(function () {});
+};
+
+window.adsShowTest = function (td, res) {
+  if (res.ok) {
+    td.innerHTML = '<span class="' + (res.state === 5 ? 'aok' : 'awarn') + '">&#10003; ' + window.esc(res.state_name || '') + '</span>';
+    td.title = res.warning || '';
+  } else {
+    td.innerHTML = '<span class="abad">&#10007; ' + window.esc(String(res.error || '').slice(0, 60)) + '</span>';
+    td.title = (res.error || '') + (res.hint ? '\n\n' + res.hint : '');
+  }
+};
+
+window.adsTest = function (plc, symbols) {
+  return fetch('/api/ads/test', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ plc: plc, symbols: symbols }) })
+    .then(function (r) { return r.json(); });
+};
+
+window.adsShowSym = function (tr, r) {
+  var td = tr.querySelector('.aval');
+  tr._tested = Date.now();
+  if (!r) { td.innerHTML = '<span class="adim">?</span>'; return; }
+  if (r.ok) {
+    td.innerHTML = '<span class="aok">' + window.esc(window.adsFmt(r.value)) + '</span> <span class="adim">' + window.esc(r.type || '') + '</span>';
+    td.title = '';
+  } else {
+    td.innerHTML = '<span class="abad">&#10007; bulunamadi</span>';
+    td.title = r.error + (r.hint ? '\n\n' + r.hint : '');
+  }
+};
+
+window.adsTestPlc = function (tr) {
+  var plc = window.adsReadPlc(tr);
+  var rows = Array.prototype.filter.call(document.querySelectorAll('#adsVarBody .avar'), function (v) {
+    return window.adsReadVar(v).plc.toLowerCase() === plc.nick.toLowerCase() && window.adsReadVar(v).symbol;
+  });
+  var td = tr.querySelector('.ast');
+  tr._tested = Date.now();
+  td.innerHTML = '<span class="adim">deneniyor...</span>';
+  return window.adsTest(plc, rows.map(function (v) { return window.adsReadVar(v).symbol; })).then(function (res) {
+    tr._tested = Date.now();
+    window.adsShowTest(td, res);
+    rows.forEach(function (v) { window.adsShowSym(v, (res.symbols || {})[window.adsReadVar(v).symbol]); });
+    window.adsMsg(res.ok ? (plc.nick + ': baglanti tamam' + (res.warning ? ' -- ' + res.warning : '')) :
+                  (plc.nick + ': ' + res.error + (res.hint ? '  \u2192  ' + res.hint : '')), res.ok ? 'ok' : 'bad');
+  }).catch(function (e) { window.adsMsg('HATA: ' + e.message, 'bad'); });
+};
+
+window.adsTestVar = function (tr) {
+  var d = window.adsReadVar(tr);
+  var ptr = Array.prototype.filter.call(document.querySelectorAll('#adsPlcBody .aplc'), function (p) {
+    return p.querySelector('.anick').value.trim().toLowerCase() === (d.plc || '').toLowerCase();
+  })[0];
+  if (!ptr) { window.adsMsg('Once bir PLC ekleyin.', 'bad'); return Promise.resolve(); }
+  if (!d.symbol) { window.adsMsg('ADS sembol yolu bos.', 'bad'); return Promise.resolve(); }
+  tr._tested = Date.now();
+  tr.querySelector('.aval').innerHTML = '<span class="adim">...</span>';
+  return window.adsTest(window.adsReadPlc(ptr), [d.symbol]).then(function (res) {
+    if (!res.ok) {
+      tr._tested = Date.now();
+      tr.querySelector('.aval').innerHTML = '<span class="abad">&#10007; PLC</span>';
+      tr.querySelector('.aval').title = res.error + (res.hint ? '\n\n' + res.hint : '');
+      window.adsMsg(d.plc + ': ' + res.error + (res.hint ? '  \u2192  ' + res.hint : ''), 'bad');
+      return;
+    }
+    var r = (res.symbols || {})[d.symbol];
+    window.adsShowSym(tr, r);
+    window.adsMsg(r && r.ok ? (d.symbol + ' = ' + window.adsFmt(r.value)) :
+                  (d.symbol + ': ' + (r ? r.error + (r.hint ? '  \u2192  ' + r.hint : '') : '?')), r && r.ok ? 'ok' : 'bad');
+  }).catch(function (e) { window.adsMsg('HATA: ' + e.message, 'bad'); });
+};
+
+window.adsDirty = function () {
+  return JSON.stringify(window.adsCollect()) !== JSON.stringify(JSON.parse(window.ADS_SAVED || '{"plcs":[],"vars":[]}'));
+};
+
+window.adsAddCard = function (tr) {
+  var d = window.adsReadVar(tr);
+  if (window.adsDirty()) { window.adsMsg('Once Kaydet: kart yalnizca kayitli degiskenden eklenir.', 'bad'); return Promise.resolve(); }
+  var sid = d.plc + '.' + d.alias;
+  return fetch('/api/webhook/sensor?manual=1&src=' + encodeURIComponent(d.plc) + '&influx_name=' + encodeURIComponent(d.alias) +
+               '&name=' + encodeURIComponent(d.alias))
+    .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.detail || r.status); return j; }); })
+    .then(function () {
+      window.adsMsg(sid + ' sol panele eklendi. Grafige surukleyin ya da formulde ' + sid + ' yazin.', 'ok');
+      return fetch('/api/sensors').then(function (r) { return r.json(); })
+        .then(function (j) { if (j && j.sensors) window.applyPool(j.sensors); });
+    }).catch(function (e) { window.adsMsg('HATA: ' + e.message, 'bad'); });
+};
+
+window.adsSave = function () {
+  var body = window.adsCollect();
+  body.vars = body.vars.filter(function (v) { return v.alias || v.symbol; });
+  return fetch('/api/ads', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.detail || ('HTTP ' + r.status)); return j; }); })
+    .then(function (j) {
+      window.adsFill(j);
+      window.applyAdsInfo({ nicks: (j.plcs || []).map(function (p) { return p.nick; }),
+                            vars: (j.vars || []).map(function (v) { return v.plc + '.' + v.alias; }) });
+      window.adsMsg('Kaydedildi. Sunucu okumaya basladi.', 'ok');
+    }).catch(function (e) { window.adsMsg('HATA: ' + e.message, 'bad'); });
+};
+
+window.openAds = function () {
+  window.adsMsg('');
+  document.getElementById('adsHint').textContent = '';
+  return fetch('/api/ads').then(function (r) { return r.json(); }).then(function (j) {
+    window.adsFill(j);
+    document.getElementById('adsMask').style.display = 'flex';
+    clearInterval(window.ADS_TIMER);
+    window.ADS_TIMER = setInterval(window.adsPoll, 1000);
+  }).catch(function (e) { window.showError('ADS ayarlari okunamadi: ' + e.message); });
+};
+window.closeAds = function () {
+  if (window.adsDirty() && !confirm('Kaydedilmemis ADS degisiklikleri var. Kapatilsin mi?')) return;
+  clearInterval(window.ADS_TIMER);
+  document.getElementById('adsMask').style.display = 'none';
+};
+
+window.initAds = function () {
+  fetch('/api/ads').then(function (r) { return r.json(); }).then(function (j) {
+    window.applyAdsInfo({ nicks: (j.plcs || []).map(function (p) { return p.nick; }),
+                          vars: (j.vars || []).map(function (v) { return v.plc + '.' + v.alias; }) });
+  }).catch(function () {});
+};
+
+/* ======================================================================================
    13c) FORMUL YARDIMI
    --------------------------------------------------------------------------------------
    FXDOC her formul fonksiyonunu anlatir. Yeni bir FXFUN eklenince buraya da bir satir
@@ -6370,6 +7205,8 @@ window.HELP_RULES =
   '<li><b>Birden fazla veritabanı:</b> <code>TAKMA_AD.alan</code> o bağlantıdan okur (<code>LCS10.AKS</code>, ' +
     '<code>ACM.T3</code>). Önek yoksa ya da <code>main.</code> / <code>base.</code> ise main bağlantı. ' +
     'Bağlantılar Ayarlar penceresinde tanımlanır. Ad o bağlantıda yoksa kartın altında uyarı çıkar.</li>' +
+  '<li><b>Beckhoff ADS:</b> <b>ADS</b> penceresinde tanımlanan PLC değişkenleri <code>PLC.AD</code> adıyla ' +
+    'okunur (<code>=PLC.XYZSD * 2</code>). Sunucu RAM\'de tutar; PLC\'ye yazılmaz.</li>' +
   '<li><b>Kendi fonksiyonların:</b> üst çubuktaki <b>ƒ Formüller</b> penceresinde <code>f(x, y=2) = x + y*x - g(y)</code> ' +
     've sabitler (<code>K_POMPA = 0.5</code>) tanımlanır; her formülde <code>=f(P1, 3)</code> diye çağrılır. ' +
     'Sabiti değiştirmek onu kullanan tüm kartları hemen günceller.</li>' +
@@ -6453,6 +7290,8 @@ window.connOf = function (sid) {
   if (i <= 0) return '';
   var head = sid.slice(0, i).toLowerCase();
   if (head === 'main' || head === 'base') return 'main';
+  var an = (window.ADSINFO && window.ADSINFO.nicks) || [];
+  for (var a = 0; a < an.length; a++) if (an[a].toLowerCase() === head) return an[a];
   for (var k = 0; k < window.CONNS.length; k++) {
     var c = window.CONNS[k];
     if (c.nick && c.nick.toLowerCase() === head) return c.main ? 'main' : c.nick;
@@ -6619,12 +7458,15 @@ window.boot = function () {
     if (e.key !== 'Escape') return;
     var hm = document.getElementById('helpMask');
     if (hm && hm.style.display === 'flex') { window.closeHelp(); return; }
+    var am = document.getElementById('adsMask');
+    if (am && am.style.display === 'flex') { window.closeAds(); return; }
     var um = document.getElementById('ufxMask');
     if (um && um.style.display === 'flex') { window.closeUfx(); return; }
     window.CHARTS.forEach(function (C) { if (C && C.fitMode) window.fitSetMode(C, false); });
   });
   window.initMaterials();
   window.initUfx();
+  window.initAds();
   window.loadConns();
   document.getElementById('helpQ').addEventListener('input', window.renderHelp);
   document.getElementById('helpMask').addEventListener('click', function (e) {
@@ -7382,6 +8224,11 @@ async def api_resolve(names: str = "") -> JSONResponse:
     for name in [n.strip() for n in names.split(",") if n.strip()][:50]:
         if not valid_sensor(name):
             continue
+        hit = ADS.lookup(name)
+        if hit is not None:
+            out[name] = {"source": hit[0], "field": hit[1] or name.split(".", 1)[1], "kind": "ads",
+                         "exists": hit[1] is not None, "found_in": []}
+            continue
         conn, field = resolve_sid(name)
         rec = {"source": "main" if conn.get("main") else conn["nick"], "field": field,
                "exists": None, "found_in": []}
@@ -7443,6 +8290,9 @@ async def api_health() -> JSONResponse:
             others.append(r)
         body["sources"] = [primary] + others
         body["all_ok"] = all(x.get("ok") for x in body["sources"])
+    if ADS.nicks():
+        body["ads"] = [{"nick": x["nick"], "ok": bool(x.get("connected")), "state": x.get("state_name", ""),
+                        "error": x.get("error", "")} for x in ADS.status()["plcs"]]
     body["app_version"] = APP_VERSION          # "version" alani InfluxDB'nin surumu
     return JSONResponse(body)
 
@@ -7704,6 +8554,89 @@ async def api_preset_import(payload: PresetImportIn) -> JSONResponse:
 
 # ---------------------------------- DATA (InfluxQL) ---------------------------------------
 
+# ---------------------------------- ADS (salt okuma) -------------------------------------
+
+class AdsConfigIn(BaseModel):
+    plcs: List[Dict[str, Any]] = []
+    vars: List[Dict[str, Any]] = []
+
+
+class AdsTestIn(BaseModel):
+    plc: Dict[str, Any] = {}
+    symbols: List[str] = []
+
+
+@app.get("/api/ads")
+async def api_ads_get() -> JSONResponse:
+    return JSONResponse({"plcs": ADS.cfg.get("plcs") or [], "vars": ADS.cfg.get("vars") or [],
+                         "status": ADS.status()["plcs"]})
+
+
+@app.get("/api/ads/status")
+async def api_ads_status() -> JSONResponse:
+    return JSONResponse(ADS.status())
+
+
+@app.post("/api/ads")
+async def api_ads_set(payload: AdsConfigIn) -> JSONResponse:
+    try:
+        cfg = validate_ads({"plcs": getattr(payload, "plcs", []) or [], "vars": getattr(payload, "vars", []) or []})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    with _ADS_LOCK:
+        write_ads(cfg)
+        ADS.apply(cfg)
+    await hub.broadcast(ads_payload())
+    return JSONResponse({"ok": True, "plcs": cfg["plcs"], "vars": cfg["vars"], "status": ADS.status()["plcs"]})
+
+
+def _ads_test_sync(plc: Dict[str, Any], symbols: List[str]) -> Dict[str, Any]:
+    """Kaydetmeden dener: baglan + read_state + her sembol icin get_symbol/read. YAZMAZ.
+       Ayni takma adli PLC zaten calisiyorsa ONUN baglantisi kullanilir (tek baglanti)."""
+    out: Dict[str, Any] = {"ok": False, "symbols": {}}
+    running = ADS.poller(plc.get("nick", ""))
+    same = running is not None and all(str(running.plc.get(k)) == str(plc.get(k)) for k in ("netid", "port", "ip"))
+    tmp = None
+    try:
+        if same and running.conn is not None:
+            pl = running
+        else:
+            tmp = AdsPoller(plc, [])
+            with tmp.io_lock:
+                tmp._open()
+            pl = tmp
+        with pl.io_lock:
+            st = pl._state()
+        out["state"], out["state_name"] = st[0], ADS_STATES.get(st[0], str(st[0]))
+        out["ok"] = True
+        if st[0] != 5:
+            out["warning"] = "PLC RUN durumunda degil ({0}); degerler degismeyebilir.".format(out["state_name"])
+        out["symbols"] = pl.read_symbols([s for s in symbols if s][:50])
+    except Exception as exc:
+        msg = _ads_err(exc)
+        out["error"], out["hint"] = msg, ads_hint(msg)
+    finally:
+        if tmp is not None:
+            with tmp.io_lock:
+                tmp._close()
+    return out
+
+
+@app.post("/api/ads/test")
+async def api_ads_test(payload: AdsTestIn) -> JSONResponse:
+    raw = dict(getattr(payload, "plc", {}) or {})
+    try:
+        cfg = validate_ads({"plcs": [dict(raw, nick=raw.get("nick") or "TEST")], "vars": []})
+    except ValueError as exc:
+        if "InfluxDB" not in str(exc) and "ayrilmis" not in str(exc):
+            return JSONResponse({"ok": False, "error": str(exc), "hint": ""})
+        cfg = validate_ads({"plcs": [dict(raw, nick="TEST")], "vars": []})
+    plc = dict(cfg["plcs"][0], nick=str(raw.get("nick") or "TEST"))
+    syms = [str(s).strip() for s in (getattr(payload, "symbols", []) or []) if str(s).strip()]
+    res = await asyncio.get_event_loop().run_in_executor(None, _ads_test_sync, plc, syms)
+    return JSONResponse(res)
+
+
 @app.get("/api/data")
 async def api_data(sensors: str = "", range: str = "5m", fine: int = 0) -> JSONResponse:
     range_key = range if range in RANGE_MAP else "5m"
@@ -7720,15 +8653,17 @@ async def api_data(sensors: str = "", range: str = "5m", fine: int = 0) -> JSONR
         return JSONResponse({"t": [], "series": {}, "interval": interval, "base_interval": fmt_interval(base_ms),
                              "fine": fine_level, "range": range_key, "points": 0})
 
-    real = [s for s in requested if not field_of(s).startswith("MOCK_")]
-    mocks = [s for s in requested if field_of(s).startswith("MOCK_")]
+    ads_ids = [s for s in requested if ADS.lookup(s) is not None]
+    real = [s for s in requested if s not in ads_ids and not field_of(s).startswith("MOCK_")]
+    mocks = [s for s in requested if s not in ads_ids and field_of(s).startswith("MOCK_")]
+    real_or_ads = bool(real or ads_ids)
 
     out_t: List[float] = []
     out_series: Dict[str, List[Optional[float]]] = {s: [] for s in requested}
     error: Optional[str] = None
     query_text = ""
 
-    if real:
+    if real_or_ads:
         # Sensorler (url, db, measurement) ucluIsune gore gruplanir: ayni kaynagi
         # paylasanlar TEK sorguda toplanir, farkli kaynaklar ayri sorgulara boluner.
         # GROUP BY time() kovalari mutlak epoch'a hizalandigi icin ayri sorgularin
@@ -7767,11 +8702,26 @@ async def api_data(sensors: str = "", range: str = "5m", fine: int = 0) -> JSONR
                 errors.append("{0}/{1}: {2}: {3}".format(
                     src_db, src_meas, type(exc).__name__, exc))
 
+        # ADS: RAM tamponu, ayni mutlak kova hizasiyla (floor(t / ivl) * ivl)
+        t0 = time.time() - seconds
+        for sid in ads_ids:
+            hit = ADS.lookup(sid)
+            if not hit or not hit[1]:
+                errors.append("ADS {0}: degisken tanimli degil (ADS penceresi)".format(sid))
+                continue
+            pl = ADS.poller(hit[0])
+            if pl is not None and not pl.status.get("connected") and pl.status.get("error"):
+                errors.append("ADS {0}: {1}".format(hit[0], pl.status["error"]))
+            for ts, v in ADS.bucketed(sid, t0, interval_sec):
+                buckets.setdefault(ts, {})[sid] = v
+            queries.append("ADS {0} <- {1}".format(sid, next(
+                (x["symbol"] for x in pl.vars if x["alias"] == hit[1]), "?") if pl else "?"))
+
         query_text = "\n".join(queries)
         if errors:
-            error = " | ".join(errors)
+            error = " | ".join(sorted(set(errors), key=errors.index))
         out_t = sorted(buckets)
-        for sid in real:
+        for sid in real + ads_ids:
             out_series[sid] = [buckets[ts].get(sid) for ts in out_t]
 
     if mocks:
@@ -7831,8 +8781,11 @@ async def api_last(sensors: str = "") -> JSONResponse:
     values: Dict[str, Optional[float]] = {s: None for s in requested}
     error: Optional[str] = None
 
-    real = [s for s in requested if not field_of(s).startswith("MOCK_")]
-    for sid in (s for s in requested if field_of(s).startswith("MOCK_")):
+    ads_ids = [s for s in requested if ADS.lookup(s) is not None]
+    for sid in ads_ids:
+        values[sid] = ADS.last(sid)
+    real = [s for s in requested if s not in ads_ids and not field_of(s).startswith("MOCK_")]
+    for sid in (s for s in requested if s not in ads_ids and field_of(s).startswith("MOCK_")):
         gen = mock_series(sid, 10, 1.0)
         values[sid] = gen["v"][-1] if gen["v"] else None
 
@@ -7885,6 +8838,7 @@ async def ws_endpoint(ws: WebSocket) -> None:
         await ws.send_text(json.dumps(preset_payload()))
         await ws.send_text(json.dumps(material_payload()))
         await ws.send_text(json.dumps(userfx_payload()))
+        await ws.send_text(json.dumps(ads_payload()))
         while True:
             await ws.receive_text()   # ping/keepalive; icerik onemli degil
     except WebSocketDisconnect:

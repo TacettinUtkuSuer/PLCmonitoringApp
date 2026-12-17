@@ -27,6 +27,7 @@ echo.
 echo [2/4] PyInstaller (onedir, konsolsuz)...
 python -m PyInstaller --noconfirm --clean --onedir --noconsole --name BenchMonitor ^
     --collect-submodules uvicorn ^
+    --hidden-import pyads ^
     --add-data "vendor;vendor" ^
     --add-data "version.txt;." ^
     main.py || goto :hata

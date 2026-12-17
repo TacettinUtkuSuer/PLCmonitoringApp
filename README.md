@@ -52,6 +52,17 @@ K_POMPA   = 0.5                           (sabit: değiştirince kullanan tüm k
 Parametreye sayı, sensör ya da ifade verilebilir. Pencerede canlı kontrol ve son değerlerle "Dene" var.
 Ad değişince onu kullanan kartlar ve fonksiyonlar otomatik yeniden yazılır. Tanımlar sunucuda (`userfx.json`).
 
+## Beckhoff ADS (TwinCAT, salt okuma)
+
+Üst çubuktaki **ADS** penceresinde PLC (takma ad, AMS NetID, port 851/852/801, periyot, pencere) ve
+değişkenler (ad → ADS sembolü, ör. `XYZSD` → `MAIN.fTemp`) tanımlanır. Sunucu her PLC'yi toplu okur,
+son 2 saati (ayarlanabilir) RAM'de tutar. Kartlar `PLC.XYZSD` adıyla grafikte ve formülde kullanılır
+(`=PLC.XYZSD * 2`). **PLC'ye hiçbir şey yazılmaz.** Webhook'ta `src=PLC` de çalışır.
+
+Gerekenler: bu PC'de TwinCAT ADS router (TcAdsDll), PLC'de bu PC için route, güvenlik duvarında TCP 48898.
+Pencerede **Test** düğmesi bağlantıyı, PLC durumunu (RUN) ve sembolleri dener; hata olursa Türkçe öneri verir.
+AMS NetID yerine `mock` yazılırsa PLC olmadan sentetik veriyle denenir.
+
 ## Windows kurulumu
 
 `derle.bat` -> `Output\kur-<sürüm>.exe` (Python 3.11 + Inno Setup 6 gerekir) ya da yukarıdaki Releases.
@@ -65,6 +76,7 @@ python tests/test_backend.py
 python tests/test_source.py
 python tests/test_conn.py
 python tests/test_userfx.py
+python tests/test_ads.py
 python tests/test_version.py
 ```
 
