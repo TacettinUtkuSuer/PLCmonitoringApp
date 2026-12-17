@@ -39,6 +39,19 @@ Parametrelerin sırası ve sayısı önemsizdir; verilmeyen alana dokunulmaz.
 
 Eski sıralı toplu yazım (`P1|Pompa|Bar|0|250`) de çalışmaya devam eder.
 
+## Kendi fonksiyonların ve sabitlerin (ƒ Formüller)
+
+Üst çubuktaki **ƒ Formüller** penceresinde bir kez tanımla, her kart formülünde kullan:
+
+```
+f(x, y=2) = x + y*x + PS04_T - g(y)       ->  kartta  =f(P1, 3)   ya da  =f(P1)   (y = 2)
+g(y)      = y * K_POMPA
+K_POMPA   = 0.5                           (sabit: değiştirince kullanan tüm kartlar güncellenir)
+```
+
+Parametreye sayı, sensör ya da ifade verilebilir. Pencerede canlı kontrol ve son değerlerle "Dene" var.
+Ad değişince onu kullanan kartlar ve fonksiyonlar otomatik yeniden yazılır. Tanımlar sunucuda (`userfx.json`).
+
 ## Windows kurulumu
 
 `derle.bat` -> `Output\kur-<sürüm>.exe` (Python 3.11 + Inno Setup 6 gerekir) ya da yukarıdaki Releases.
@@ -51,6 +64,7 @@ Port kurulumda sorulur (varsayılan 8989).
 python tests/test_backend.py
 python tests/test_source.py
 python tests/test_conn.py
+python tests/test_userfx.py
 python tests/test_version.py
 ```
 

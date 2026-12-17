@@ -753,6 +753,69 @@ def write_materials(data: Dict[str, Any]) -> None:
 
 
 # ==========================================================================================
+# 5d) KULLANICI FONKSIYONLARI VE SABITLERI  (userfx.json -> TUM PC'ler ayni listeyi gorur)
+#     f(x, y=2) = x + y*x + PS04_T - g(y)      |      K_POMPA = 0.85
+#     Govde METIN olarak saklanir; derleme/degerlendirme tarayicida (formul motoru).
+# ==========================================================================================
+
+USERFX_PATH = os.environ.get("BENCHMONITOR_USERFX_FILE") or os.path.join(BASE_DIR, "userfx.json")
+_UFX_LOCK = threading.Lock()
+UFX_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
+UFX_BODY_MAX = 2000
+# Yerlesik fonksiyon adlari (formul motorundaki FXFUN ile ayni; test_userfx_ui.js esitligi denetler)
+BUILTIN_FX = (
+    "sqrt", "abs", "sign", "exp", "ln", "log", "log10", "log2", "pow", "mod", "hypot", "round",
+    "floor", "ceil", "trunc", "min", "max", "sum", "avg", "mean", "clamp", "sin", "cos", "tan",
+    "asin", "acos", "atan", "atan2", "deg", "rad", "if", "coalesce", "ma", "lpf", "hpf", "median",
+    "deriv", "r1233zde_sattemp", "r1233zde_satpre",
+)
+_MAT_SUFFIX_RE = re.compile(r"_(dens|cp|dvis|cond)$", re.I)
+
+
+def load_userfx() -> Dict[str, Any]:
+    data: Dict[str, Any] = {"functions": {}, "constants": {}}
+    try:
+        if os.path.exists(USERFX_PATH):
+            with open(USERFX_PATH, "r", encoding="utf-8") as fh:
+                disk = json.load(fh)
+            if isinstance(disk, dict):
+                data["functions"] = disk.get("functions") or {}
+                data["constants"] = disk.get("constants") or {}
+    except Exception as exc:  # bozuk dosya servisi oldurmesin
+        print("[USERFX] read error:", exc)
+    return data
+
+
+def write_userfx(data: Dict[str, Any]) -> None:
+    tmp = USERFX_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1, ensure_ascii=False)
+    os.replace(tmp, USERFX_PATH)
+
+
+def ufx_name_error(name: str, kind: str, data: Dict[str, Any], old: str = "") -> Optional[str]:
+    """Ad kurallari: tanimlayici, yerlesik/malzeme fonksiyonuyla ve baska bir kullanici
+       fonksiyonu/sabitiyle CAKISMAZ (buyuk/kucuk harf onemsiz)."""
+    if not UFX_NAME_RE.match(name or ""):
+        return "Gecersiz ad '{0}': harf ya da _ ile baslar, A-Z a-z 0-9 _ (en fazla 32).".format(name)
+    low = name.lower()
+    if low in BUILTIN_FX or low in ("pi", "e", "main", "base"):
+        return "'{0}' yerlesik bir ad; baska bir ad secin.".format(name)
+    if kind == "function" and _MAT_SUFFIX_RE.search(name):
+        return "'{0}' malzeme fonksiyonu gibi gorunuyor (_dens/_cp/_dvis/_cond ile bitmesin).".format(name)
+    for k2 in ("functions", "constants"):
+        for other in data.get(k2, {}):
+            if other.lower() == low and other != old:
+                return "'{0}' zaten tanimli ({1}).".format(other, "fonksiyon" if k2 == "functions" else "sabit")
+    return None
+
+
+def userfx_payload() -> Dict[str, Any]:
+    d = load_userfx()
+    return {"type": "userfx", "functions": d["functions"], "constants": d["constants"]}
+
+
+# ==========================================================================================
 # 6) WEBSOCKET HUB  (reactive pool -> all connected screens, no F5)
 # ==========================================================================================
 
@@ -1090,6 +1153,38 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
   color:var(--txt);border:1px solid var(--line);border-radius:3px;padding:6px;box-sizing:border-box}
 #matModal .units td:nth-child(2){font-weight:700;color:var(--warn)}
 #matMsg{min-height:16px;margin-top:6px}
+#ufxMask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:900;align-items:center;justify-content:center}
+#ufxModal{background:var(--panel);border:1px solid var(--line);border-radius:6px;width:980px;max-width:96vw;
+  height:86vh;max-height:92vh;display:flex;flex-direction:column;font-size:12px}
+#ufxHead{display:flex;align-items:center;gap:10px;padding:12px 16px 8px;border-bottom:1px solid var(--line)}
+#ufxHead h3{margin:0;font-size:14px;flex:1}
+#ufxWrap{flex:1;display:flex;min-height:0}
+#ufxLeft{width:260px;flex:none;border-right:1px solid var(--line);overflow:auto;padding:8px}
+#ufxLeft input{width:100%;box-sizing:border-box;padding:5px 7px;margin-bottom:6px}
+#ufxLeft .usec{display:flex;align-items:center;justify-content:space-between;margin:10px 0 4px;
+  color:var(--dim);font-size:11px;font-weight:700;letter-spacing:.5px}
+#ufxLeft .uit{padding:5px 7px;border-radius:3px;cursor:pointer;font-family:Consolas,monospace;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border:1px solid transparent}
+#ufxLeft .uit:hover{background:#1b2230}
+#ufxLeft .uit.sel{border-color:var(--accent);background:#16202e}
+#ufxLeft .uit small{color:var(--dim);font-family:inherit}
+#ufxLeft .uempty{color:var(--dim);padding:2px 7px}
+#ufxRight{flex:1;overflow:auto;padding:12px 16px;min-width:0}
+#ufxRight .frow{margin-bottom:10px}
+#ufxRight label{display:block;color:var(--dim);margin-bottom:3px}
+#ufxRight input[type=text]{width:100%;box-sizing:border-box;padding:6px;font-family:Consolas,monospace}
+#ufxRight textarea{width:100%;box-sizing:border-box;min-height:110px;font-family:Consolas,monospace;font-size:13px;
+  background:#0f131c;color:var(--txt);border:1px solid var(--line);border-radius:3px;padding:7px}
+#ufxRight .row2{display:flex;gap:8px;align-items:flex-end}
+#ufxRight .row2>div{flex:1}
+#ufxRight code{background:#0f131c;padding:1px 4px;border-radius:3px;color:var(--accent);font-family:Consolas,monospace}
+#ufxRight .hint{color:var(--dim);line-height:1.5}
+.uchk{min-height:16px;margin-top:4px;font-family:Consolas,monospace}
+.uchk.ok{color:var(--ok)}.uchk.bad{color:var(--bad)}
+#ufxTryOut{font-family:Consolas,monospace;font-size:14px;margin-top:4px;min-height:18px}
+#ufxUses{color:var(--dim);margin-top:8px}
+#ufxMsg{min-height:16px;padding:0 16px 10px}
+#ufxMsg.ok{color:var(--ok)}#ufxMsg.bad{color:var(--bad)}
 #helpMask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:900;align-items:center;justify-content:center}
 #helpModal{background:var(--panel);border:1px solid var(--line);border-radius:6px;width:900px;max-width:96vw;
   max-height:92vh;display:flex;flex-direction:column;font-size:12px}
@@ -1132,6 +1227,8 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
   <div class="sep"></div>
   <span id="dbstat"><span id="dbdot"></span><span id="dbtxt">baglanti bekleniyor</span></span>
   <div class="sep"></div>
+  <button class="btn" id="ufxBtn" onclick="window.openUfx()"
+          title="Kendi fonksiyonlarin ve sabitlerin: f(x, y) = ... bir kez tanimla, her formulde kullan">&#402; Formuller</button>
   <button class="btn" onclick="window.openHelp()" title="Formul fonksiyonlari: ne yapar, ne alir, hangi birimde">? Yardim</button>
   <button class="btn" onclick="window.openMaterials()"
           title="Malzeme tablolari (CSV): formulde AD_dens(sicaklik) gibi kullanilir">&#9879; Malzemeler</button>
@@ -1184,6 +1281,82 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
       <button class="btn" onclick="window.closeHelp()">Kapat</button>
     </div>
     <div id="helpBody"></div>
+  </div>
+</div>
+
+<!-- ================= KULLANICI FONKSIYONLARI MODAL ================= -->
+<div id="ufxMask">
+  <div id="ufxModal">
+    <div id="ufxHead">
+      <h3>&#402; Fonksiyonlar ve sabitler</h3>
+      <button class="btn" onclick="window.closeUfx()">Kapat</button>
+    </div>
+    <div id="ufxWrap">
+      <div id="ufxLeft">
+        <input type="text" id="ufxQ" placeholder="ara..." spellcheck="false">
+        <div class="usec">FONKSIYONLAR <button class="btn sm" id="ufxNewFn" onclick="window.ufxNew('function')">+ Fonksiyon</button></div>
+        <div id="ufxFnList"></div>
+        <div class="usec">SABITLER <button class="btn sm" id="ufxNewCo" onclick="window.ufxNew('constant')">+ Sabit</button></div>
+        <div id="ufxCoList"></div>
+      </div>
+      <div id="ufxRight">
+        <div id="ufxIntro" class="hint">
+          <p>Burada tanimlanan <b>fonksiyonlar</b> ve <b>sabitler</b> sunucuda saklanir (tum PC'lerde ayni) ve
+          her kart formulunde kullanilabilir. Ana ekran sade kalir; kartta yalnizca <code>=f(P1, 3)</code> yazilir.</p>
+          <p><b>Fonksiyon:</b> <code>f(x, y=2)</code> imzasi + govde <code>x + y*x + PS04_T - g(y)</code>.
+          Parametreler sayi, sensor ya da ifade alabilir (<code>f(P1*2, K_POMPA)</code>); <code>=2</code> gibi
+          varsayilan deger verilen parametre cagride atlanabilir. Govdede sensor adlari, diger fonksiyonlar,
+          sabitler ve tum yerlesik fonksiyonlar (<code>ma</code>, <code>lpf</code>, malzeme...) kullanilabilir.</p>
+          <p><b>Sabit:</b> sonradan degistirilebilen sayi (<code>K_POMPA = 0.5</code>). Degistirince onu
+          kullanan tum kartlar aninda yeni degerle hesaplanir.</p>
+          <p>Ad degistirince onu kullanan kart formulleri ve diger fonksiyonlar da otomatik guncellenir.</p>
+        </div>
+
+        <div id="ufxFnEd" style="display:none">
+          <div class="frow"><label>Imza &mdash; ad(parametreler); varsayilan icin <code>y=2</code></label>
+            <input type="text" id="ufxSig" placeholder="f(x, y=2)" spellcheck="false" autocomplete="off"></div>
+          <div class="frow"><label>Govde (= yazmadan)</label>
+            <textarea id="ufxBodyTx" spellcheck="false" placeholder="x + y*x + PS04_T - g(y)"></textarea>
+            <div id="ufxChk" class="uchk"></div></div>
+          <div class="row2" style="margin-bottom:10px">
+            <div><label>Sensor ekle (imlecin oldugu yere)</label>
+              <input type="text" id="ufxPick" list="ufxSensors" placeholder="P1 / LCS10.AKS" spellcheck="false" autocomplete="off"></div>
+            <button class="btn" id="ufxPickBtn" onclick="window.ufxInsertPick()">Ekle</button>
+          </div>
+          <datalist id="ufxSensors"></datalist>
+          <div class="frow"><label>Aciklama (istege bagli)</label>
+            <input type="text" id="ufxDesc" maxlength="200" placeholder="ne hesaplar, birim..."></div>
+          <div class="frow"><label>Dene &mdash; son canli degerlerle (kaydetmeden)</label>
+            <div class="row2"><div><input type="text" id="ufxTry" spellcheck="false" placeholder="f(P1, 3)"></div>
+              <button class="btn" id="ufxTryBtn" onclick="window.ufxTryRun()">Hesapla</button></div>
+            <div id="ufxTryOut"></div></div>
+          <div id="ufxUses"></div>
+          <div class="mfoot">
+            <button class="btn" id="ufxDel" onclick="window.ufxDelete()">Sil</button>
+            <div style="flex:1"></div>
+            <button class="btn" id="ufxSave" onclick="window.ufxSave()">Kaydet</button>
+          </div>
+        </div>
+
+        <div id="ufxCoEd" style="display:none">
+          <div class="row2" style="margin-bottom:10px">
+            <div><label>Ad</label><input type="text" id="ufxCoName" placeholder="K_POMPA" maxlength="32" spellcheck="false"></div>
+            <div><label>Deger</label><input type="text" id="ufxCoVal" placeholder="0.5" spellcheck="false"></div>
+            <div><label>Birim (istege bagli)</label><input type="text" id="ufxCoUnit" maxlength="24" placeholder="bar"></div>
+          </div>
+          <div class="frow"><label>Aciklama (istege bagli)</label>
+            <input type="text" id="ufxCoDesc" maxlength="200"></div>
+          <div id="ufxCoChk" class="uchk"></div>
+          <div id="ufxCoUses"></div>
+          <div class="mfoot">
+            <button class="btn" id="ufxCoDel" onclick="window.ufxDelete()">Sil</button>
+            <div style="flex:1"></div>
+            <button class="btn" id="ufxCoSave" onclick="window.ufxSave()">Kaydet</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="ufxMsg"></div>
   </div>
 </div>
 
@@ -2882,6 +3055,71 @@ window.syncChartsWithPool = function () {
    ====================================================================================== */
 window.FXCACHE = {};                              /* formul metni -> derlenmis sonuc */
 
+/* --- KULLANICI FONKSIYONLARI VE SABITLERI (Formuller penceresi; userfx.json) ---------
+   f(x, y=2) = x + y*x + PS04_T - g(y)  ->  =f(P1, 3) yazildiginda govde CAGRI YERINDE
+   acilir: parametreler cagiridaki argumanlarla (sayi, sensor ya da ifade) degistirilir.
+   Boylece ma/lpf gibi gecmise bakan fonksiyonlar ve ic ice cagrilar sorunsuz calisir;
+   kendini (dolayli da olsa) cagiran fonksiyon reddedilir. Sabitler (K_POMPA) derlemede
+   sayiya cevrilir. Liste degisince FXCACHE temizlenir. */
+window.USERFX = { functions: {}, constants: {} };
+window.FXBIND = null;          /* gecerli parametre baglamasi: ad -> arguman AST'si */
+window.FXSTACK = [];           /* acilmakta olan fonksiyonlar (dongu tespiti) */
+
+window.fxClone = function (n) { return JSON.parse(JSON.stringify(n)); };
+
+window.ufxFind = function (name) {
+  var low = String(name || '').toLowerCase(), fns = window.USERFX.functions || {};
+  for (var k in fns) {
+    if (Object.prototype.hasOwnProperty.call(fns, k) && k.toLowerCase() === low) return { name: k, def: fns[k] };
+  }
+  return null;
+};
+
+window.ufxConst = function (name) {
+  var c = (window.USERFX.constants || {})[name];
+  return (c && isFinite(c.value)) ? Number(c.value) : null;
+};
+
+window.ufxExpand = function (uf, args) {
+  var low = uf.name.toLowerCase();
+  if (window.FXSTACK.indexOf(low) >= 0) {
+    throw new Error('Dongusel fonksiyon: ' + window.FXSTACK.concat(low).join(' -> '));
+  }
+  var ps = uf.def.params || [];
+  if (args.length > ps.length) throw new Error(uf.name + '() en fazla ' + ps.length + ' arguman alir');
+  var bind = {};
+  ps.forEach(function (p, i) {
+    if (i < args.length) bind[p.name] = args[i];
+    else if (p['default'] != null) bind[p.name] = { t: 'n', v: Number(p['default']) };
+    else throw new Error(uf.name + '(): ' + p.name + ' verilmedi');
+  });
+  var saveB = window.FXBIND;
+  window.FXSTACK.push(low);
+  window.FXBIND = bind;
+  try {
+    return window.fxParse(uf.def.body);
+  } catch (e) {
+    var m = (e && e.message) || String(e);
+    throw new Error(m.indexOf(uf.name + '(): ') === 0 || m.indexOf('Dongusel') === 0 ? m : uf.name + '(): ' + m);
+  } finally {
+    window.FXBIND = saveB;
+    window.FXSTACK.pop();
+  }
+};
+
+window.applyUserFx = function (d) {
+  window.USERFX = { functions: (d && d.functions) || {}, constants: (d && d.constants) || {} };
+  window.FXCACHE = {};
+  if (window.CHARTS && window.CHARTS.length) {
+    window.renderPool(true);
+    window.refreshAll(false);
+    window.alarmWatch();
+  }
+  if (document.getElementById('ufxMask') && document.getElementById('ufxMask').style.display === 'flex') {
+    window.renderUfxList();
+  }
+};
+
 /* --- MALZEME FONKSIYONLARI:  AD_dens(x) AD_cp(x) AD_dvis(x) AD_cond(x) -----------------
    Tablolar sunucudadir (materials.json) ve WebSocket ile her ekrana gelir.
    x = sicaklik [degC]; satirlar arasinda DOGRUSAL ara deger; aralik disi -> bos. */
@@ -3150,6 +3388,15 @@ window.fxParse = function (src) {
         key = t.v.toLowerCase();
         spec = window.FXFUN[key] || window.fxMatSpec(key);
         if (!spec) {
+          var uf = window.ufxFind(t.v);
+          if (uf) {                                  /* KULLANICI FONKSIYONU: yerinde acilir */
+            pos++; args = [];
+            if (!eat(')')) {
+              do { args.push(pExpr()); } while (eat(','));
+              need(')');
+            }
+            return window.ufxExpand(uf, args);
+          }
           if (window.MATRE.test(key)) {
             throw new Error("Malzeme bulunamadi: '" + t.v.replace(window.MATRE, '$1') +
                             "' (Malzemeler penceresinden ekleyin)");
@@ -3181,6 +3428,11 @@ window.fxParse = function (src) {
         }
         return { t: 'f', f: key, args: args };
       }
+      if (!t.br && window.FXBIND && Object.prototype.hasOwnProperty.call(window.FXBIND, t.v)) {
+        return window.fxClone(window.FXBIND[t.v]);   /* fonksiyon parametresi -> cagiridaki arguman */
+      }
+      var cv = t.br ? null : window.ufxConst(t.v);
+      if (cv != null) return { t: 'n', v: cv };      /* kullanici sabiti */
       return { t: 'r', id: t.v, br: !!t.br };
     }
     if (t.t === 'op' && t.v === '(') { pos++; e = pExpr(); need(')'); return e; }
@@ -3208,6 +3460,7 @@ window.fxCompile = function (src) {
   var key = String(src == null ? '' : src);
   if (window.FXCACHE[key]) return window.FXCACHE[key];
   var out;
+  window.FXBIND = null; window.FXSTACK = [];
   try {
     var ast = window.fxParse(key);
     out = { ast: ast, deps: window.fxDeps(ast, []), err: null };
@@ -3536,7 +3789,8 @@ window.fxBadNames = function (deps) {
 /* Formul metninde bir degisken adini (oldId) yenisiyle degistirir. Sozcuk
    cozumleyiciyle ayni kurallar: fonksiyon adlarina, sayilara ve baska adlarin
    PARCALARINA dokunulmaz; [KOSELI] yazimi da yakalanir. */
-window.fxRename = function (src, oldId, newId) {
+window.fxRename = function (src, oldId, newId, mode) {
+  var isCallMode = mode === 'call';
   src = String(src || '');
   var out = '', i = 0, n = src.length, c, st, w, end, j;
   var dig = function (ch) { return ch >= '0' && ch <= '9'; };
@@ -3558,7 +3812,7 @@ window.fxRename = function (src, oldId, newId) {
     if (c === '[') {
       end = src.indexOf(']', i + 1);
       if (end < 0) { out += src.slice(i); break; }
-      out += (src.slice(i + 1, end).trim() === oldId) ? ('[' + newId + ']') : src.slice(i, end + 1);
+      out += (!isCallMode && src.slice(i + 1, end).trim() === oldId) ? ('[' + newId + ']') : src.slice(i, end + 1);
       i = end + 1;
       continue;
     }
@@ -3570,7 +3824,8 @@ window.fxRename = function (src, oldId, newId) {
       j = i;
       while (j < n && /\s/.test(src.charAt(j))) j++;
       var isCall = src.charAt(j) === '(';
-      out += (w === oldId && !isCall) ? (plain ? newId : '[' + newId + ']') : w;
+      var hit = isCallMode ? (isCall && w.toLowerCase() === String(oldId).toLowerCase()) : (w === oldId && !isCall);
+      out += hit ? ((isCallMode || plain) ? newId : '[' + newId + ']') : w;
       continue;
     }
     out += c;
@@ -4578,6 +4833,7 @@ window.connectWS = function () {
     /* preset listesi GLOBAL: baska bir PC preset kaydederse liste aninda tazelenir */
     else if (msg.type === 'materials') window.applyMaterials(msg.materials || {});
     else if (msg.type === 'config') window.loadConns();
+    else if (msg.type === 'userfx') window.applyUserFx(msg);
     else if (msg.type === 'presets') {
       window.PRESETS = msg.names || [];
       var sel = document.getElementById('presetSel');
@@ -5636,6 +5892,422 @@ window.initMaterials = function () {
 };
 
 /* ======================================================================================
+   13b-2) KULLANICI FONKSIYONLARI / SABITLER PENCERESI  ("f Formuller")
+   --------------------------------------------------------------------------------------
+   Tanimlar sunucuda (userfx.json) ve WS 'userfx' ile her ekrana gelir (applyUserFx).
+   Motor tarafi: fxParse cagriyi derleme aninda govdeyle ACAR (ufxExpand); sabitler
+   derlemede sayiya doner. Bu pencere yalnizca duzenleyicidir.
+   ====================================================================================== */
+window.UFX_SEL = null;        /* {kind:'function'|'constant', name: 'f' | null (yeni)} */
+window.UFX_DIRTY = false;
+
+window.ufxMsg = function (txt, cls) {
+  var m = document.getElementById('ufxMsg');
+  if (!m) return;
+  m.textContent = txt || '';
+  m.className = cls || '';
+};
+
+window.ufxSigText = function (name, def) {
+  return name + '(' + (def.params || []).map(function (p) {
+    return p.name + (p['default'] != null ? '=' + p['default'] : '');
+  }).join(', ') + ')';
+};
+
+/* "f(x, y=2)" -> {name, params:[{name, default}]}. Tam yazim "f(x)=x*2" de kabul:
+   o zaman govde de doner. */
+window.ufxParseSig = function (text) {
+  text = String(text || '').trim();
+  var m = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:=\s*([\s\S]*))?$/.exec(text);
+  if (!m) throw new Error('Imza "ad(x, y)" biciminde olmali');
+  var params = [], seen = {};
+  var inner = m[2].trim();
+  if (inner) {
+    inner.split(',').forEach(function (part) {
+      var pm = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*([-+]?[0-9.,eE+-]+))?\s*$/.exec(part);
+      if (!pm) throw new Error('Gecersiz parametre: "' + part.trim() + '"');
+      if (seen[pm[1]]) throw new Error('Parametre iki kez yazilmis: ' + pm[1]);
+      seen[pm[1]] = 1;
+      var dv = null;
+      if (pm[2] != null) {
+        dv = Number(pm[2].replace(',', '.'));
+        if (!isFinite(dv)) throw new Error(pm[1] + ' icin varsayilan deger sayi olmali');
+      }
+      params.push({ name: pm[1], 'default': dv });
+    });
+  }
+  /* zorunlu parametre varsayilanli olandan sonra gelemez */
+  var opt = false;
+  params.forEach(function (p) {
+    if (p['default'] != null) opt = true;
+    else if (opt) throw new Error(p.name + ': varsayilansiz parametre, varsayilanli olanlardan once yazilmali');
+  });
+  return { name: m[1], params: params, body: m[3] != null ? m[3].trim() : null };
+};
+
+/* Ad kurallari (sunucu da denetler; burada anlik geri bildirim icin) */
+window.ufxNameErr = function (name, kind, oldName) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,31}$/.test(name)) return 'Gecersiz ad: harf ya da _ ile baslar, A-Z a-z 0-9 _ (en fazla 32)';
+  var low = name.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(window.FXFUN, low) || low === 'pi' || low === 'e' ||
+      low === 'main' || low === 'base') return '"' + name + '" yerlesik bir ad; baska bir ad secin';
+  if (kind === 'function' && /_(dens|cp|dvis|cond)$/i.test(name)) return 'Malzeme fonksiyonu gibi gorunuyor (_dens/_cp/_dvis/_cond ile bitmesin)';
+  var U = window.USERFX, hit = null;
+  ['functions', 'constants'].forEach(function (k) {
+    Object.keys(U[k] || {}).forEach(function (o) {
+      if (o.toLowerCase() === low && !(k === kind + 's' && oldName && o.toLowerCase() === oldName.toLowerCase())) hit = o + ' (' + (k === 'functions' ? 'fonksiyon' : 'sabit') + ')';
+    });
+  });
+  return hit ? ('"' + hit + '" zaten tanimli') : null;
+};
+
+/* Taslak fonksiyonu GECICI olarak USERFX'e koyup cb'yi calistirir (kaydetmeden kontrol / deneme) */
+window.ufxWithDraft = function (draft, cb) {
+  var saveU = window.USERFX, saveC = window.FXCACHE;
+  var fns = {};
+  Object.keys(saveU.functions || {}).forEach(function (k) {
+    var sel = window.UFX_SEL;
+    if (sel && sel.kind === 'function' && sel.name && k === sel.name) return;
+    fns[k] = saveU.functions[k];
+  });
+  if (draft) fns[draft.name] = { params: draft.params, body: draft.body, desc: '' };
+  window.USERFX = { functions: fns, constants: saveU.constants || {} };
+  window.FXCACHE = {};
+  try { return cb(); }
+  finally { window.USERFX = saveU; window.FXCACHE = saveC; }
+};
+
+/* Bir formul metni verilen adi kullaniyor mu? (fonksiyon: cagri, sabit: degisken) */
+window.ufxRefers = function (src, kind, name) {
+  if (!src) return false;
+  var probe = '\u0001UFX\u0001';
+  return window.fxRename(src, name, probe, kind === 'function' ? 'call' : '') !== String(src);
+};
+
+window.ufxUses = function (kind, name) {
+  var cards = [], fns = [];
+  window.allSensors().forEach(function (s) {
+    if (s.expr && window.ufxRefers(s.expr, kind, name)) cards.push(s.sensor_id);
+  });
+  var F = window.USERFX.functions || {};
+  Object.keys(F).forEach(function (k) {
+    if (kind === 'function' && k === name) return;
+    if (window.ufxRefers(F[k].body, kind, name)) fns.push(k);
+  });
+  return { cards: cards, fns: fns };
+};
+
+window.ufxUsesText = function (u) {
+  var p = [];
+  if (u.cards.length) p.push('kartlar: ' + u.cards.join(', '));
+  if (u.fns.length) p.push('fonksiyonlar: ' + u.fns.join(', '));
+  return p.length ? ('Kullanildigi yerler -- ' + p.join('; ')) : 'Henuz hicbir yerde kullanilmiyor.';
+};
+
+window.renderUfxList = function () {
+  var q = (document.getElementById('ufxQ').value || '').trim().toLowerCase();
+  var U = window.USERFX, sel = window.UFX_SEL || {};
+  var mk = function (kind, items, box, fmt) {
+    var h = '';
+    items.sort(function (a, b) { return a.toLowerCase() < b.toLowerCase() ? -1 : 1; }).forEach(function (k) {
+      var txt = fmt(k);
+      if (q && txt.toLowerCase().indexOf(q) < 0) return;
+      h += '<div class="uit' + (sel.kind === kind && sel.name === k ? ' sel' : '') + '" data-kind="' + kind +
+           '" data-name="' + window.esc(k) + '" title="' + window.esc(txt) + '">' + window.esc(txt) + '</div>';
+    });
+    document.getElementById(box).innerHTML = h || '<div class="uempty">' + (q ? 'sonuc yok' : 'henuz yok') + '</div>';
+  };
+  var F = U.functions || {}, C = U.constants || {};
+  mk('function', Object.keys(F), 'ufxFnList', function (k) { return window.ufxSigText(k, F[k]) + ' = ' + F[k].body; });
+  mk('constant', Object.keys(C), 'ufxCoList', function (k) {
+    return k + ' = ' + C[k].value + (C[k].unit ? ' ' + C[k].unit : '');
+  });
+};
+
+window.ufxShow = function (which) {
+  document.getElementById('ufxIntro').style.display = which ? 'none' : '';
+  document.getElementById('ufxFnEd').style.display = which === 'function' ? '' : 'none';
+  document.getElementById('ufxCoEd').style.display = which === 'constant' ? '' : 'none';
+};
+
+window.ufxConfirmLeave = function () {
+  return !window.UFX_DIRTY || confirm('Kaydedilmemis degisiklikler var. Vazgecilsin mi?');
+};
+
+window.ufxSelect = function (kind, name, force) {
+  if (!force && !window.ufxConfirmLeave()) return;
+  window.UFX_SEL = { kind: kind, name: name };
+  window.UFX_DIRTY = false;
+  window.ufxMsg('');
+  var U = window.USERFX;
+  if (kind === 'function') {
+    var d = name ? U.functions[name] : null;
+    document.getElementById('ufxSig').value = d ? window.ufxSigText(name, d) : '';
+    document.getElementById('ufxBodyTx').value = d ? d.body : '';
+    document.getElementById('ufxDesc').value = d ? (d.desc || '') : '';
+    document.getElementById('ufxTry').value = d ? (name + '(' + (d.params || []).filter(function (p) {
+      return p['default'] == null; }).map(function () { return '1'; }).join(', ') + ')') : '';
+    document.getElementById('ufxTryOut').textContent = '';
+    document.getElementById('ufxUses').textContent = name ? window.ufxUsesText(window.ufxUses('function', name)) : '';
+    document.getElementById('ufxDel').style.display = name ? '' : 'none';
+    window.ufxRefreshPick();
+    window.ufxCheck();
+  } else {
+    var c = name ? U.constants[name] : null;
+    document.getElementById('ufxCoName').value = name || '';
+    document.getElementById('ufxCoVal').value = c ? c.value : '';
+    document.getElementById('ufxCoUnit').value = c ? (c.unit || '') : '';
+    document.getElementById('ufxCoDesc').value = c ? (c.desc || '') : '';
+    document.getElementById('ufxCoUses').textContent = name ? window.ufxUsesText(window.ufxUses('constant', name)) : '';
+    document.getElementById('ufxCoDel').style.display = name ? '' : 'none';
+    window.ufxCoCheck();
+  }
+  window.ufxShow(kind);
+  window.renderUfxList();
+  var f = document.getElementById(kind === 'function' ? (name ? 'ufxBodyTx' : 'ufxSig') : (name ? 'ufxCoVal' : 'ufxCoName'));
+  if (f) f.focus();
+};
+
+window.ufxNew = function (kind) {
+  if (!window.ufxConfirmLeave()) return;
+  window.ufxSelect(kind, null, true);
+  if (kind === 'function') {
+    var n = 1;
+    while (window.ufxNameErr('f' + n, 'function', null)) n++;
+    document.getElementById('ufxSig').value = 'f' + n + '(x)';
+    document.getElementById('ufxBodyTx').value = '';
+    window.ufxCheck();
+  }
+};
+
+window.ufxRefreshPick = function () {
+  var dl = document.getElementById('ufxSensors');
+  if (!dl) return;
+  var ids = window.allSensors().map(function (s) { return s.sensor_id; });
+  Object.keys(window.USERFX.constants || {}).forEach(function (k) { ids.push(k); });
+  dl.innerHTML = ids.map(function (i) { return '<option value="' + window.esc(i) + '">'; }).join('');
+};
+
+window.ufxInsertPick = function () {
+  var pk = document.getElementById('ufxPick'), ta = document.getElementById('ufxBodyTx');
+  var v = (pk.value || '').trim();
+  if (!v) return;
+  if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(v)) v = '[' + v + ']';
+  var a = ta.selectionStart != null ? ta.selectionStart : ta.value.length;
+  var b = ta.selectionEnd != null ? ta.selectionEnd : a;
+  ta.value = ta.value.slice(0, a) + v + ta.value.slice(b);
+  ta.focus();
+  ta.selectionStart = ta.selectionEnd = a + v.length;
+  pk.value = '';
+  window.UFX_DIRTY = true;
+  window.ufxCheck();
+};
+
+/* Editordeki fonksiyonu oku; hata varsa throw */
+window.ufxReadFn = function () {
+  var sig = window.ufxParseSig(document.getElementById('ufxSig').value);
+  var body = sig.body != null && sig.body !== '' ? sig.body : document.getElementById('ufxBodyTx').value;
+  body = String(body || '').trim().replace(/^=\s*/, '');
+  return { name: sig.name, params: sig.params, body: body, desc: document.getElementById('ufxDesc').value.trim() };
+};
+
+/* Canli kontrol: imza + ad + govdenin derlenmesi (parametreler 1 sayisina baglanir) */
+window.ufxCheck = function () {
+  var out = document.getElementById('ufxChk');
+  var set = function (t, c) { out.textContent = t; out.className = 'uchk' + (c ? ' ' + c : ''); };
+  var d;
+  try { d = window.ufxReadFn(); } catch (e) { set('! ' + e.message, 'bad'); return null; }
+  var sel = window.UFX_SEL || {};
+  var ne = window.ufxNameErr(d.name, 'function', sel.name);
+  if (ne) { set('! ' + ne, 'bad'); return null; }
+  if (!d.body) { set('govde bos', 'bad'); return null; }
+  var res = window.ufxWithDraft(d, function () {
+    try {
+      window.FXBIND = null; window.FXSTACK = [];
+      var call = d.name + '(' + d.params.map(function () { return '1'; }).join(',') + ')';
+      var ast = window.fxParse(call);
+      return { deps: window.fxDeps(ast, []) };
+    } catch (e) { return { err: (e && e.message) || String(e) }; }
+  });
+  if (res.err) { set('! ' + res.err, 'bad'); return null; }
+  var bad = window.fxBadNames(res.deps);
+  if (bad.length) { set('! gecersiz ad: ' + bad.join(', '), 'bad'); return null; }
+  var unused = d.params.filter(function (p) { return !window.ufxRefers(d.body, 'constant', p.name); })
+                       .map(function (p) { return p.name; });
+  set('tamam -- ' + (res.deps.length ? 'okudugu sensorler: ' + res.deps.join(', ') : 'sensor okumaz') +
+      (unused.length ? '   (kullanilmayan parametre: ' + unused.join(', ') + ')' : ''), 'ok');
+  return d;
+};
+
+window.ufxCoRead = function () {
+  var raw = String(document.getElementById('ufxCoVal').value || '').trim().replace(',', '.');
+  return { name: document.getElementById('ufxCoName').value.trim(), value: raw === '' ? NaN : Number(raw),
+           unit: document.getElementById('ufxCoUnit').value.trim(), desc: document.getElementById('ufxCoDesc').value.trim() };
+};
+
+window.ufxCoCheck = function () {
+  var out = document.getElementById('ufxCoChk');
+  var set = function (t, c) { out.textContent = t; out.className = 'uchk' + (c ? ' ' + c : ''); };
+  var c = window.ufxCoRead();
+  if (!c.name) { set('', ''); return null; }
+  var ne = window.ufxNameErr(c.name, 'constant', (window.UFX_SEL || {}).name);
+  if (ne) { set('! ' + ne, 'bad'); return null; }
+  if (!isFinite(c.value)) { set('! deger sayi olmali', 'bad'); return null; }
+  if (window.poolFind(c.name)) {
+    set('tamam -- dikkat: havuzda "' + c.name + '" adli kart da var; formullerde sabit onceliklidir', 'ok');
+  } else set('tamam', 'ok');
+  return c;
+};
+
+/* Deneme: taslakla derle, kullandigi sensorlerin SON degerlerini cek, hesapla */
+window.ufxTryRun = function () {
+  var out = document.getElementById('ufxTryOut');
+  var d = window.ufxCheck();
+  if (!d) { out.textContent = 'once yukaridaki hatayi duzeltin'; return Promise.resolve(); }
+  var src = String(document.getElementById('ufxTry').value || '').trim().replace(/^=\s*/, '');
+  if (!src) { out.textContent = 'ornek bir cagri yazin: ' + d.name + '(P1, 3)'; return Promise.resolve(); }
+  var comp = window.ufxWithDraft(d, function () {
+    try { window.FXBIND = null; window.FXSTACK = []; var a = window.fxParse(src); return { ast: a, deps: window.fxDeps(a, []) }; }
+    catch (e) { return { err: (e && e.message) || String(e) }; }
+  });
+  if (comp.err) { out.textContent = '! ' + comp.err; return Promise.resolve(); }
+  var plan = window.fxPlan(comp.deps);
+  out.textContent = 'hesaplaniyor...';
+  var fin = function (values) {
+    window.fxFillValues(values, plan.order);
+    var v = window.ufxWithDraft(d, function () {
+      return window.fxRun(comp.ast, function (k) { return values[k]; }, null);
+    });
+    var used = comp.deps.map(function (k) {
+      var x = values[k];
+      return k + '=' + ((x == null || !isFinite(x)) ? 'bos' : window.fxNum(x));
+    });
+    out.textContent = '= ' + ((v == null || !isFinite(v)) ? 'bos' : window.fxNum(v)) +
+                      (used.length ? '    (' + used.join(', ') + ')' : '');
+  };
+  if (!plan.fetch.length) { fin({}); return Promise.resolve(); }
+  return fetch('/api/last?sensors=' + encodeURIComponent(plan.fetch.join(',')))
+    .then(function (r) { return r.json(); })
+    .then(function (j) { fin((j && j.values) || {}); })
+    .catch(function (e) { out.textContent = '! ' + e.message; });
+};
+
+window.ufxPost = function (url, body, method) {
+  return fetch(url, { method: method || 'POST', headers: { 'Content-Type': 'application/json' },
+                      body: body == null ? undefined : JSON.stringify(body) })
+    .then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) throw new Error((j && j.detail) || ('HTTP ' + r.status));
+        return j;
+      });
+    });
+};
+
+/* Ad degisimi: kullanan kart formulleri + fonksiyon govdeleri tarayicida yeniden yazilir,
+   sunucuya TEK istekte gider. Preset kartlari yalnizca bu ekranda guncellenir. */
+window.ufxRenameRefs = function (kind, oldName, newName) {
+  var mode = kind === 'function' ? 'call' : '';
+  var cards = {}, bodies = {};
+  window.allSensors().forEach(function (s) {
+    if (!s.expr) return;
+    var ne = window.fxRename(s.expr, oldName, newName, mode);
+    if (ne === s.expr) return;
+    if (window.isPresetOnly(s.sensor_id)) s.expr = ne;
+    else cards[s.sensor_id] = ne;
+  });
+  var F = window.USERFX.functions || {};
+  Object.keys(F).forEach(function (k) {
+    var nb = window.fxRename(F[k].body, oldName, newName, mode);
+    if (nb !== F[k].body) bodies[(kind === 'function' && k === oldName) ? newName : k] = nb;
+  });
+  return window.ufxPost('/api/userfx/rename', { kind: kind, old: oldName, 'new': newName,
+                                               card_exprs: cards, fn_bodies: bodies })
+    .then(function (j) {
+      /* ekranda da hemen (WS yayinini beklemeden) */
+      Object.keys(cards).forEach(function (k) { var o = window.poolFind(k); if (o) o.expr = cards[k]; });
+      return j;
+    });
+};
+
+window.ufxSave = function () {
+  var sel = window.UFX_SEL;
+  if (!sel) return Promise.resolve();
+  var kind = sel.kind, d, payload, name;
+  if (kind === 'function') {
+    d = window.ufxCheck();
+    if (!d) { window.ufxMsg('Kaydedilmedi: once hatayi duzeltin.', 'bad'); return Promise.resolve(); }
+    name = d.name;
+    payload = { params: d.params, body: d.body, desc: d.desc };
+  } else {
+    d = window.ufxCoCheck();
+    if (!d) { window.ufxMsg('Kaydedilmedi: ad ve sayisal deger gerekli.', 'bad'); return Promise.resolve(); }
+    name = d.name;
+    payload = { value: d.value, unit: d.unit, desc: d.desc };
+  }
+  var chain = Promise.resolve();
+  if (sel.name && sel.name !== name) {
+    chain = window.ufxRenameRefs(kind, sel.name, name).then(function (j) { window.applyUserFx(j); });
+  }
+  return chain.then(function () {
+    return window.ufxPost('/api/userfx/' + kind + '/' + encodeURIComponent(name), payload);
+  }).then(function (j) {
+    window.applyUserFx(j);
+    window.UFX_DIRTY = false;
+    window.ufxSelect(kind, j.name || name, true);
+    window.ufxMsg('"' + (j.name || name) + '" kaydedildi. Tum ekranlara gonderildi.', 'ok');
+  }).catch(function (e) { window.ufxMsg('HATA: ' + e.message, 'bad'); });
+};
+
+window.ufxDelete = function () {
+  var sel = window.UFX_SEL;
+  if (!sel || !sel.name) return Promise.resolve();
+  var u = window.ufxUses(sel.kind, sel.name);
+  var warn = (u.cards.length || u.fns.length) ? ('\n\nDIKKAT: ' + window.ufxUsesText(u) + '\nBunlar hata verecek.') : '';
+  if (!confirm('"' + sel.name + '" SUNUCUDAN silinsin mi? Tum PC\'lerden kaybolur.' + warn)) return Promise.resolve();
+  return window.ufxPost('/api/userfx/' + sel.kind + '/' + encodeURIComponent(sel.name), null, 'DELETE')
+    .then(function (j) {
+      window.applyUserFx(j);
+      window.UFX_SEL = null; window.UFX_DIRTY = false;
+      window.ufxShow(null);
+      window.renderUfxList();
+      window.ufxMsg('"' + sel.name + '" silindi.', 'ok');
+    }).catch(function (e) { window.ufxMsg('HATA: ' + e.message, 'bad'); });
+};
+
+window.openUfx = function () {
+  window.renderUfxList();
+  window.ufxMsg('');
+  if (!window.UFX_SEL) window.ufxShow(null);
+  document.getElementById('ufxMask').style.display = 'flex';
+};
+window.closeUfx = function () {
+  if (!window.ufxConfirmLeave()) return;
+  window.UFX_DIRTY = false;
+  document.getElementById('ufxMask').style.display = 'none';
+};
+
+window.initUfx = function () {
+  document.getElementById('ufxQ').addEventListener('input', window.renderUfxList);
+  ['ufxFnList', 'ufxCoList'].forEach(function (id) {
+    document.getElementById(id).addEventListener('click', function (e) {
+      var it = e.target.closest('.uit');
+      if (it) window.ufxSelect(it.getAttribute('data-kind'), it.getAttribute('data-name'));
+    });
+  });
+  var tmr = null;
+  var onFn = function () { window.UFX_DIRTY = true; clearTimeout(tmr); tmr = setTimeout(window.ufxCheck, 200); };
+  ['ufxSig', 'ufxBodyTx', 'ufxDesc'].forEach(function (id) { document.getElementById(id).addEventListener('input', onFn); });
+  ['ufxCoName', 'ufxCoVal', 'ufxCoUnit', 'ufxCoDesc'].forEach(function (id) {
+    document.getElementById(id).addEventListener('input', function () { window.UFX_DIRTY = true; window.ufxCoCheck(); });
+  });
+  document.getElementById('ufxTry').addEventListener('keydown', function (e) { if (e.key === 'Enter') window.ufxTryRun(); });
+  document.getElementById('ufxPick').addEventListener('keydown', function (e) { if (e.key === 'Enter') window.ufxInsertPick(); });
+  fetch('/api/userfx').then(function (r) { return r.json(); })
+    .then(function (j) { window.applyUserFx(j); })
+    .catch(function () {});
+};
+
+/* ======================================================================================
    13c) FORMUL YARDIMI
    --------------------------------------------------------------------------------------
    FXDOC her formul fonksiyonunu anlatir. Yeni bir FXFUN eklenince buraya da bir satir
@@ -5698,6 +6370,9 @@ window.HELP_RULES =
   '<li><b>Birden fazla veritabanı:</b> <code>TAKMA_AD.alan</code> o bağlantıdan okur (<code>LCS10.AKS</code>, ' +
     '<code>ACM.T3</code>). Önek yoksa ya da <code>main.</code> / <code>base.</code> ise main bağlantı. ' +
     'Bağlantılar Ayarlar penceresinde tanımlanır. Ad o bağlantıda yoksa kartın altında uyarı çıkar.</li>' +
+  '<li><b>Kendi fonksiyonların:</b> üst çubuktaki <b>ƒ Formüller</b> penceresinde <code>f(x, y=2) = x + y*x - g(y)</code> ' +
+    've sabitler (<code>K_POMPA = 0.5</code>) tanımlanır; her formülde <code>=f(P1, 3)</code> diye çağrılır. ' +
+    'Sabiti değiştirmek onu kullanan tüm kartları hemen günceller.</li>' +
   '<li>Hesap kartları <code>CALC_&lt;AD&gt;</code> adıyla başka formüllerde kullanılır; kart adı değişince her yerde güncellenir.</li>' +
   '<li>Sabitler: <code>pi</code>, <code>e</code>. Fonksiyon adlarında büyük/küçük harf önemsiz.</li>' +
   '<li><b>Boş değer:</b> girdilerden biri boşsa (veri yok, aralık dışı, 0\'a bölme) sonuç boştur; ' +
@@ -5732,6 +6407,20 @@ window.renderHelp = function () {
            '. Tablo aralığı dışında sonuç boştur.</div>';
     }
   });
+  var U = window.USERFX || {}, uh = '';
+  Object.keys(U.functions || {}).sort().forEach(function (k) {
+    var d = U.functions[k], sig = window.ufxSigText(k, d);
+    if (q && (sig + ' ' + d.body + ' ' + (d.desc || '')).toLowerCase().indexOf(q) < 0) return;
+    uh += '<tr><td class="sig"><code>' + window.esc(sig) + '</code></td><td>' + window.esc(d.desc || '') +
+          '</td><td class="un"></td><td class="ex"><code>= ' + window.esc(d.body) + '</code></td></tr>';
+  });
+  Object.keys(U.constants || {}).sort().forEach(function (k) {
+    var c = U.constants[k];
+    if (q && (k + ' ' + (c.desc || '') + ' ' + (c.unit || '')).toLowerCase().indexOf(q) < 0) return;
+    uh += '<tr><td class="sig"><code>' + window.esc(k) + '</code></td><td>' + window.esc(c.desc || 'sabit') +
+          '</td><td class="un">' + window.esc(c.unit || '') + '</td><td class="ex"><code>' + window.esc(String(c.value)) + '</code></td></tr>';
+  });
+  if (uh) { h += '<h4>Kullanıcı tanımlı (ƒ Formüller)</h4><table>' + uh + '</table>'; order.push('ufx'); }
   if (!order.length) h += '<div class="ex" style="margin-top:12px">"' + window.esc(q) + '" için sonuç yok.</div>';
   box.innerHTML = h;
 };
@@ -5930,9 +6619,12 @@ window.boot = function () {
     if (e.key !== 'Escape') return;
     var hm = document.getElementById('helpMask');
     if (hm && hm.style.display === 'flex') { window.closeHelp(); return; }
+    var um = document.getElementById('ufxMask');
+    if (um && um.style.display === 'flex') { window.closeUfx(); return; }
     window.CHARTS.forEach(function (C) { if (C && C.fitMode) window.fitSetMode(C, false); });
   });
   window.initMaterials();
+  window.initUfx();
   window.loadConns();
   document.getElementById('helpQ').addEventListener('input', window.renderHelp);
   document.getElementById('helpMask').addEventListener('click', function (e) {
@@ -6845,6 +7537,147 @@ async def api_material_delete(name: str) -> JSONResponse:
     return JSONResponse({"ok": True, "removed": len(removed), "materials": load_materials()})
 
 
+class UfxFunctionIn(BaseModel):
+    params: List[Dict[str, Any]] = []      # [{"name": "x", "default": null | sayi}]
+    body: str = ""
+    desc: str = ""
+
+
+class UfxConstantIn(BaseModel):
+    value: Any = None
+    unit: str = ""
+    desc: str = ""
+
+
+class UfxRenameIn(BaseModel):
+    kind: str = "function"                 # function | constant
+    old: str = ""
+    new: str = ""
+    card_exprs: Dict[str, str] = {}        # yeniden yazilmis kart formulleri (tarayici hesaplar)
+    fn_bodies: Dict[str, str] = {}         # yeniden yazilmis fonksiyon govdeleri
+
+
+@app.get("/api/userfx")
+async def api_userfx() -> JSONResponse:
+    d = load_userfx()
+    return JSONResponse({"functions": d["functions"], "constants": d["constants"], "reserved": list(BUILTIN_FX)})
+
+
+@app.post("/api/userfx/function/{name}")
+async def api_userfx_function(name: str, payload: UfxFunctionIn) -> JSONResponse:
+    name = (name or "").strip()
+    params: List[Dict[str, Any]] = []
+    seen = set()
+    for raw in (payload.params or []):
+        pn = str((raw or {}).get("name") or "").strip()
+        if not UFX_NAME_RE.match(pn):
+            raise HTTPException(status_code=400, detail="Gecersiz parametre adi '{0}'.".format(pn))
+        if pn in seen:
+            raise HTTPException(status_code=400, detail="Parametre iki kez yazilmis: {0}".format(pn))
+        seen.add(pn)
+        dv = (raw or {}).get("default")
+        if dv is not None and dv != "":
+            try:
+                dv = float(dv)
+                if not math.isfinite(dv):
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="{0} icin varsayilan deger sayi olmali.".format(pn))
+        else:
+            dv = None
+        params.append({"name": pn, "default": dv})
+    body = (payload.body or "").strip()
+    if body.startswith("="):
+        body = body[1:].strip()
+    if not body:
+        raise HTTPException(status_code=400, detail="Fonksiyon govdesi bos.")
+    if len(body) > UFX_BODY_MAX:
+        raise HTTPException(status_code=400, detail="Govde en fazla {0} karakter.".format(UFX_BODY_MAX))
+    with _UFX_LOCK:
+        data = load_userfx()
+        existing = next((k for k in data["functions"] if k.lower() == name.lower()), None)
+        err = ufx_name_error(name, "function", data, old=existing or "")
+        if err:
+            raise HTTPException(status_code=400, detail=err)
+        if existing and existing != name:
+            del data["functions"][existing]
+        data["functions"][name] = {"params": params, "body": body, "desc": (payload.desc or "").strip()[:200]}
+        write_userfx(data)
+    await hub.broadcast(userfx_payload())
+    return JSONResponse({"ok": True, "name": name, **{k: v for k, v in userfx_payload().items() if k != "type"}})
+
+
+@app.post("/api/userfx/constant/{name}")
+async def api_userfx_constant(name: str, payload: UfxConstantIn) -> JSONResponse:
+    name = (name or "").strip()
+    try:
+        val = float(str(payload.value).replace(",", "."))
+        if not math.isfinite(val):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Sabitin degeri sayi olmali.")
+    with _UFX_LOCK:
+        data = load_userfx()
+        existing = next((k for k in data["constants"] if k.lower() == name.lower()), None)
+        err = ufx_name_error(name, "constant", data, old=existing or "")
+        if err:
+            raise HTTPException(status_code=400, detail=err)
+        if existing and existing != name:
+            del data["constants"][existing]
+        data["constants"][name] = {"value": val, "unit": (payload.unit or "").strip()[:24],
+                                   "desc": (payload.desc or "").strip()[:200]}
+        write_userfx(data)
+    await hub.broadcast(userfx_payload())
+    return JSONResponse({"ok": True, "name": name, **{k: v for k, v in userfx_payload().items() if k != "type"}})
+
+
+@app.delete("/api/userfx/{kind}/{name}")
+async def api_userfx_delete(kind: str, name: str) -> JSONResponse:
+    key = "functions" if kind == "function" else "constants"
+    with _UFX_LOCK:
+        data = load_userfx()
+        gone = [k for k in data[key] if k.lower() == (name or "").lower()]
+        for k in gone:
+            del data[key][k]
+        if gone:
+            write_userfx(data)
+    await hub.broadcast(userfx_payload())
+    return JSONResponse({"ok": True, "removed": len(gone), **{k: v for k, v in userfx_payload().items() if k != "type"}})
+
+
+@app.post("/api/userfx/rename")
+async def api_userfx_rename(payload: UfxRenameIn) -> JSONResponse:
+    """Fonksiyon / sabit adini degistirir; onu kullanan kart formulleri ve fonksiyon
+       govdeleri AYNI istekte guncellenir (yeniden yazim tarayicida, formul cozumleyicisiyle)."""
+    key = "functions" if payload.kind == "function" else "constants"
+    old, new = (payload.old or "").strip(), (payload.new or "").strip()
+    with _UFX_LOCK:
+        data = load_userfx()
+        cur = next((k for k in data[key] if k.lower() == old.lower()), None)
+        if cur is None:
+            raise HTTPException(status_code=404, detail="'{0}' bulunamadi.".format(old))
+        err = ufx_name_error(new, payload.kind, data, old=cur)
+        if err:
+            raise HTTPException(status_code=400, detail=err)
+        data[key][new] = data[key].pop(cur)
+        for fname, body in (payload.fn_bodies or {}).items():
+            if fname in data["functions"] and body:
+                data["functions"][fname]["body"] = str(body)[:UFX_BODY_MAX]
+        write_userfx(data)
+    changed = 0
+    for sid, text in (payload.card_exprs or {}).items():
+        rec = next((x for x in state["pool_sensors"] if x["sensor_id"] == sid), None)
+        parsed = parse_expr(text)
+        if rec is not None and parsed is not KEEP and parsed:
+            rec["expr"] = parsed
+            changed += 1
+    if changed:
+        await publish_pool()
+    await hub.broadcast(userfx_payload())
+    return JSONResponse({"ok": True, "name": new, "cards": changed,
+                         **{k: v for k, v in userfx_payload().items() if k != "type"}})
+
+
 class PresetImportIn(BaseModel):
     presets: Dict[str, Any] = {}
 
@@ -7051,6 +7884,7 @@ async def ws_endpoint(ws: WebSocket) -> None:
         await ws.send_text(json.dumps(pool_payload()))
         await ws.send_text(json.dumps(preset_payload()))
         await ws.send_text(json.dumps(material_payload()))
+        await ws.send_text(json.dumps(userfx_payload()))
         while True:
             await ws.receive_text()   # ping/keepalive; icerik onemli degil
     except WebSocketDisconnect:
