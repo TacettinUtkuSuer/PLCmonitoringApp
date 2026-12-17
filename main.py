@@ -97,12 +97,18 @@ def get_port() -> int:
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 
 DEFAULT_CONFIG: Dict[str, Any] = {
+    # --- MAIN (varsayilan) baglanti: eski surumlerle ayni alanlar ---
     "influx_url": "http://10.10.2.6:8086",
     "db": "lc_100",
     "username": "",
     "password": "",
     "measurement": "telemetry",
+    "main_nick": "",              # main'in istege bagli takma adi (main./base. her zaman calisir)
+    "main_kind": "influx1",       # influx1 | influx2
+    "token": "",                  # influx2 icin
     "refresh_ms": 1000,
+    # --- EK baglantilar: [{nick, kind, url, db, measurement, username, password, token}] ---
+    "connections": [],
 }
 
 _CFG_LOCK = threading.Lock()
@@ -124,6 +130,9 @@ def load_config() -> Dict[str, Any]:
 def save_config(new_cfg: Dict[str, Any]) -> Dict[str, Any]:
     with _CFG_LOCK:
         cfg = load_config()
+        if new_cfg.get("connections") is not None:
+            new_cfg = dict(new_cfg)
+            new_cfg.update(apply_connections(cfg, new_cfg.pop("connections")))
         for key in DEFAULT_CONFIG:
             if key in new_cfg and new_cfg[key] is not None:
                 cfg[key] = new_cfg[key]
@@ -135,6 +144,176 @@ def save_config(new_cfg: Dict[str, Any]) -> Dict[str, Any]:
         with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh, indent=2, ensure_ascii=False)
         return cfg
+
+
+# ------------------------------------------------------------------------------------------
+# 1b) BAGLANTILAR (birden fazla InfluxDB; her biri bir TAKMA AD ile)
+#   * main: yukaridaki eski alanlar (influx_url, db, ...). Takma adsiz kartlar ve
+#     kaynak belirtmeyen webhook'lar buraya gider. "main." ve "base." onekleri de main'dir.
+#   * ek baglantilar: CONFIG["connections"]. Kart kimligi  TAKMA_AD.alan  (LCS10.AKS).
+#   * kind: influx1 (InfluxQL, istege bagli kullanici/sifre) | influx2 (ayni InfluxQL,
+#     v1 uyumluluk ucu /query + "Authorization: Token ..."; bucket icin DBRP eslemesi gerekir)
+# ------------------------------------------------------------------------------------------
+NICK_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,23}$")
+RESERVED_NICKS = ("main", "base")
+CONN_KINDS = ("influx1", "influx2")
+
+
+def _norm_conn(raw: Dict[str, Any]) -> Dict[str, Any]:
+    kind = str(raw.get("kind") or "influx1").strip().lower()
+    return {
+        "nick": str(raw.get("nick") or "").strip(),
+        "kind": kind if kind in CONN_KINDS else "influx1",
+        "url": str(raw.get("url") or raw.get("influx_url") or "").strip().rstrip("/"),
+        "db": str(raw.get("db") or "").strip(),
+        "measurement": str(raw.get("measurement") or "").strip() or "telemetry",
+        "username": str(raw.get("username") or ""),
+        "password": str(raw.get("password") or ""),
+        "token": str(raw.get("token") or ""),
+    }
+
+
+def main_conn(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    c = cfg if cfg is not None else CONFIG
+    m = _norm_conn({"nick": c.get("main_nick"), "kind": c.get("main_kind"), "url": c.get("influx_url"),
+                    "db": c.get("db"), "measurement": c.get("measurement"), "username": c.get("username"),
+                    "password": c.get("password"), "token": c.get("token")})
+    m["main"] = True
+    return m
+
+
+def extra_conns(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    c = cfg if cfg is not None else CONFIG
+    out = []
+    for raw in (c.get("connections") or []):
+        if isinstance(raw, dict):
+            x = _norm_conn(raw)
+            x["main"] = False
+            out.append(x)
+    return out
+
+
+def all_conns(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    return [main_conn(cfg)] + extra_conns(cfg)
+
+
+def conn_by_nick(nick: str) -> Optional[Dict[str, Any]]:
+    """main/base, main'in takma adi ya da bir ek baglantinin takma adi (buyuk/kucuk harf onemsiz)."""
+    n = (nick or "").strip().lower()
+    if not n:
+        return None
+    if n in RESERVED_NICKS:
+        return main_conn()
+    for c in all_conns():
+        if c["nick"] and c["nick"].lower() == n:
+            return c
+    return None
+
+
+def resolve_sid(sid: str) -> Tuple[Dict[str, Any], str]:
+    """Kart kimligi / formuldeki ad -> (baglanti, InfluxDB alan adi).
+       'LCS10.AKS' -> (LCS10, 'AKS'); 'main.AKS' -> (main, 'AKS'); 'AKS' -> (main, 'AKS').
+       Noktadan onceki kisim TANIMLI bir takma ad degilse ad oldugu gibi main'de aranir
+       (alan adinda nokta olan eski sensorler bozulmaz)."""
+    if "." in sid:
+        head, rest = sid.split(".", 1)
+        c = conn_by_nick(head)
+        if c is not None and rest:
+            return c, rest
+    return main_conn(), sid
+
+
+def field_of(sid: str) -> str:
+    return resolve_sid(sid)[1]
+
+
+def canonical_sid(name: str, src: str = "") -> str:
+    """Webhook / elle girilen ad + istege bagli kaynak -> kart kimligi.
+       main'deki sensorler ONEKSIZ ('AKS'); diger baglantilar 'TAKMA.alan'.
+       Bilinmeyen kaynak -> ValueError."""
+    name = (name or "").strip()
+    conn, field = resolve_sid(name)
+    if src and src.strip():
+        c = conn_by_nick(src)
+        if c is None:
+            known = ", ".join(["main"] + [x["nick"] for x in extra_conns() if x["nick"]])
+            raise ValueError("Bilinmeyen kaynak '{0}'. Tanimli: {1}".format(src.strip(), known))
+        conn = c
+    if conn.get("main"):
+        return field
+    return "{0}.{1}".format(conn["nick"], field)
+
+
+def apply_connections(old: Dict[str, Any], items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Ayarlar penceresinden gelen TAM baglanti listesini (biri main) dogrular ve
+       config alanlarina cevirir. Bos gelen sifre/token ESKISI korunur (tarayiciya
+       gonderilmezler); clear_password / clear_token ile silinir."""
+    if not isinstance(items, list) or not items:
+        raise ValueError("En az bir baglanti gerekir.")
+    olds = {(c["nick"].lower() if c["nick"] else ""): c for c in all_conns(old)}
+    old_main = main_conn(old)
+    rows = []
+    mains = 0
+    seen = set()
+    for i, raw in enumerate(items):
+        if not isinstance(raw, dict):
+            continue
+        c = _norm_conn(raw)
+        is_main = bool(raw.get("main"))
+        mains += 1 if is_main else 0
+        label = c["nick"] or ("main" if is_main else "#{0}".format(i + 1))
+        if c["nick"]:
+            if not NICK_RE.match(c["nick"]):
+                raise ValueError("Gecersiz takma ad '{0}': harfle baslar, A-Z a-z 0-9 _ (en fazla 24).".format(c["nick"]))
+            if c["nick"].lower() in RESERVED_NICKS:
+                raise ValueError("'{0}' ayrilmis bir addir (main/base her zaman ana baglantiyi gosterir).".format(c["nick"]))
+            if c["nick"].lower() in seen:
+                raise ValueError("Takma ad iki kez kullanilmis: {0}".format(c["nick"]))
+            seen.add(c["nick"].lower())
+        elif not is_main:
+            raise ValueError("Ek baglantilarin takma adi zorunludur (satir {0}).".format(i + 1))
+        if not c["url"]:
+            raise ValueError("{0}: adres (URL) bos.".format(label))
+        if not c["db"]:
+            raise ValueError("{0}: veritabani / bucket adi bos.".format(label))
+        prev = olds.get(c["nick"].lower()) if c["nick"] else (old_main if is_main else None)
+        if prev is None and is_main:
+            prev = old_main
+        for key in ("password", "token"):
+            if raw.get("clear_" + key):
+                c[key] = ""
+            elif not c[key] and prev is not None:
+                c[key] = prev.get(key, "")
+        c["main"] = is_main
+        rows.append(c)
+    if mains != 1:
+        raise ValueError("Tam olarak BIR baglanti main olarak isaretlenmeli.")
+    m = next(r for r in rows if r["main"])
+    return {
+        "influx_url": m["url"], "db": m["db"], "measurement": m["measurement"],
+        "username": m["username"], "password": m["password"], "token": m["token"],
+        "main_nick": m["nick"], "main_kind": m["kind"],
+        "connections": [{k: r[k] for k in ("nick", "kind", "url", "db", "measurement",
+                                            "username", "password", "token")}
+                        for r in rows if not r["main"]],
+    }
+
+
+def public_conn(c: Dict[str, Any]) -> Dict[str, Any]:
+    """Tarayiciya giden hali: sifre / token GONDERILMEZ, yalnizca kayitli olup olmadigi."""
+    out = {k: c.get(k) for k in ("nick", "kind", "url", "db", "measurement", "username", "main")}
+    out["has_password"] = bool(c.get("password"))
+    out["has_token"] = bool(c.get("token"))
+    return out
+
+
+def public_config() -> Dict[str, Any]:
+    out = {k: v for k, v in CONFIG.items() if k not in ("password", "token", "connections")}
+    out["password"] = ""
+    out["has_password"] = bool(CONFIG.get("password"))
+    out["has_token"] = bool(CONFIG.get("token"))
+    out["connections"] = [public_conn(c) for c in all_conns()]
+    return out
 
 
 CONFIG: Dict[str, Any] = load_config()
@@ -337,7 +516,9 @@ def iso_to_epoch(value: Any) -> Optional[float]:
 # ==========================================================================================
 
 def build_influxql(sensors: List[str], range_key: str, interval: str, measurement: str) -> str:
-    selects = ", ".join('last("{0}") AS "{0}"'.format(s) for s in sensors)
+    # alan adi baglanti oneki OLMADAN sorgulanir, sonuc kart kimligiyle adlandirilir:
+    #   last("AKS") AS "LCS10.AKS"     (main'deki kartlarda ikisi ayni: last("P1") AS "P1")
+    selects = ", ".join('last("{0}") AS "{1}"'.format(field_of(s), s) for s in sensors)
     return (
         'SELECT {sel} FROM "{meas}" '
         'WHERE time > now() - {rng} '
@@ -362,18 +543,37 @@ def http_client() -> Any:
     return client
 
 
+def conn_for(url: str, db: str) -> Dict[str, Any]:
+    """Sorgunun gidecegi (url, db) icin kimlik bilgisi tasiyan baglanti: once url+db,
+       sonra yalnizca url eslesmesi; hicbiri yoksa main (eski davranis)."""
+    url = (url or "").rstrip("/")
+    conns = all_conns()
+    for c in conns:
+        if c["url"] == url and c["db"] == db:
+            return c
+    for c in conns:
+        if c["url"] == url:
+            return c
+    return conns[0]
+
+
+def auth_kwargs(c: Dict[str, Any]) -> Dict[str, Any]:
+    if c.get("kind") == "influx2":
+        return {"headers": {"Authorization": "Token " + c.get("token", "")}} if c.get("token") else {}
+    if c.get("username"):
+        return {"auth": (c.get("username") or "", c.get("password") or "")}
+    return {}
+
+
 async def influx_query(query: str, base_url: Optional[str] = None,
                        db: Optional[str] = None) -> Dict[str, Any]:
-    """base_url / db verilmezse genel ayar kullanilir (sensor bazli gecersiz
-       kilma bu iki parametre ile gelir)."""
+    """base_url / db verilmezse main kullanilir. Kimlik bilgisi (kullanici/sifre ya da
+       Influx 2 token'i) o url+db'yi tanimlayan baglantidan alinir."""
     cfg = CONFIG
     root = str(base_url if base_url else cfg["influx_url"]).rstrip("/")
-    url = root + "/query"
-    params = {"db": str(db if db else cfg["db"]), "q": query}
-    auth = None
-    if cfg.get("username"):
-        auth = (cfg.get("username") or "", cfg.get("password") or "")
-    resp = await http_client().get(url, params=params, auth=auth)
+    dbn = str(db if db else cfg["db"])
+    params = {"db": dbn, "q": query}
+    resp = await http_client().get(root + "/query", params=params, **auth_kwargs(conn_for(root, dbn)))
     resp.raise_for_status()
     return resp.json()
 
@@ -385,9 +585,10 @@ def sensor_source(sid: str) -> Tuple[str, str, str]:
        BIRBIRINDEN BAGIMSIZ cozulur -- yalnizca 'db' gonderilmis bir sensor,
        url ve measurement'i genel ayardan almaya devam eder."""
     rec = next((s for s in state["pool_sensors"] if s["sensor_id"] == sid), None) or {}
-    url = rec.get("url") or CONFIG.get("influx_url") or ""
-    db = rec.get("db") or CONFIG.get("db") or ""
-    meas = rec.get("meas") or CONFIG.get("measurement") or "telemetry"
+    conn = resolve_sid(sid)[0]
+    url = rec.get("url") or conn.get("url") or ""
+    db = rec.get("db") or conn.get("db") or ""
+    meas = rec.get("meas") or conn.get("measurement") or "telemetry"
     return (str(url).rstrip("/"), str(db), str(meas))
 
 
@@ -593,6 +794,41 @@ def pool_payload() -> Dict[str, Any]:
     return {"type": "pool", "sensors": state["pool_sensors"]}
 
 
+# Sol paneldeki kartlar (esikler, formuller, kaynaklar, sira dahil) diske yazilir:
+# servis yeniden baslasa / guncellense de kartlar geri gelir.
+POOL_PATH = os.environ.get("BENCHMONITOR_POOL_FILE") or os.path.join(BASE_DIR, "pool.json")
+
+
+def save_pool() -> None:
+    try:
+        tmp = POOL_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state["pool_sensors"], fh, ensure_ascii=False)
+        os.replace(tmp, POOL_PATH)
+    except Exception as exc:  # disk hatasi canli izlemeyi durdurmasin
+        print("[POOL] yazilamadi:", exc)
+
+
+def load_pool() -> None:
+    try:
+        if os.path.exists(POOL_PATH):
+            with open(POOL_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, list):
+                state["pool_sensors"] = [x for x in data if isinstance(x, dict) and valid_sensor(str(x.get("sensor_id", "")))]
+    except Exception as exc:
+        print("[POOL] okunamadi, bos havuzla baslaniyor:", exc)
+
+
+async def publish_pool() -> None:
+    """Havuz degisti: diske yaz + tum ekranlara yayinla."""
+    save_pool()
+    await hub.broadcast(pool_payload())
+
+
+load_pool()
+
+
 def preset_payload() -> Dict[str, Any]:
     return {"type": "presets", "names": preset_names()}
 
@@ -716,10 +952,12 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
   font-family:ui-monospace,Consolas,"DejaVu Sans Mono",monospace}
 .fxv.bad{color:var(--bad)}
 .fxv.ok{color:var(--ok)}
+.fxv .nwarn{color:var(--warn)}
 .scard.draft{border-left-color:var(--warn) !important;border-color:var(--warn);background:#191d16}
 .scard.draft .fxi{border-color:var(--warn)}
 .fxtag{font-size:9px;color:var(--accent);border:1px solid #16354e;border-radius:3px;padding:0 3px;flex:none}
 .srctag{font-size:9px;color:#d8a13a;border:1px solid #5a4318;border-radius:3px;padding:0 3px;flex:none;cursor:help}
+.srctag.contag{color:#7cc4ff;border-color:#16354e}
 
 /* ---------- ALARM: YANIP SONME ---------- */
 @keyframes alarmCard{0%,100%{background:var(--panel2);border-color:var(--line)}
@@ -817,7 +1055,22 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
 
 /* ---------- MODAL ---------- */
 #mask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:900;align-items:center;justify-content:center}
-#modal{background:var(--panel);border:1px solid var(--line);border-radius:6px;width:420px;max-width:92vw;padding:16px}
+#modal{background:var(--panel);border:1px solid var(--line);border-radius:6px;width:760px;max-width:96vw;padding:16px;
+  max-height:92vh;overflow:auto}
+#modal h4{margin:14px 0 6px;font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.5px}
+#modal .cnote{font-size:11px;color:var(--dim);line-height:1.5;margin-bottom:8px}
+#modal .cnote code{background:#0f131c;padding:0 4px;border-radius:3px;color:var(--accent)}
+.conn{border:1px solid var(--line);border-radius:5px;padding:8px;margin-bottom:8px;background:var(--panel2)}
+.conn.ismain{border-color:var(--accent)}
+.conn .crow{display:flex;gap:6px;align-items:center;margin-bottom:6px;flex-wrap:wrap}
+.conn .crow:last-child{margin-bottom:0}
+.conn label{font-size:10px;color:var(--dim);display:flex;flex-direction:column;gap:2px;flex:1;min-width:110px}
+.conn input,.conn select{width:100%;padding:4px 6px;font-size:12px}
+.conn .mainsel{flex:none;min-width:0;flex-direction:row;align-items:center;gap:4px;font-size:11px;color:var(--txt);cursor:pointer}
+.conn .mainsel input{width:auto}
+.conn .ctest{font-size:11px;flex:1;min-width:200px}
+.conn .ctest.ok{color:var(--ok)} .conn .ctest.bad{color:var(--bad)} .conn .ctest.warn{color:var(--warn)}
+.conn .narrow{flex:0 0 110px;min-width:90px}
 #modal h3{margin:0 0 12px;font-size:14px}
 .frow{display:flex;flex-direction:column;gap:3px;margin-bottom:10px}
 .frow label{font-size:11px;color:var(--dim)}
@@ -902,22 +1155,21 @@ select:focus,input:focus{outline:none;border-color:var(--accent)}
 <!-- ================= SETTINGS MODAL ================= -->
 <div id="mask">
   <div id="modal">
-    <h3>&#9881; InfluxDB Baglanti Ayarlari</h3>
-    <div class="frow"><label>InfluxDB URL</label><input type="text" id="cfgUrl" placeholder="http://10.10.2.6:8086"
-         title="VARSAYILAN sunucu. Webhook'ta influx_url gonderilen sensorler kendi sunucusunu kullanir."></div>
-    <div class="frow"><label>Veritabani Adi (db)</label><input type="text" id="cfgDb" placeholder="lc_100"
-         title="VARSAYILAN veritabani. Webhook'ta db gonderilen sensorler kendi db'sini kullanir."></div>
-    <div class="frow"><label>Measurement</label><input type="text" id="cfgMeas" placeholder="telemetry"
-         title="VARSAYILAN measurement. Webhook'ta measurement gonderilen sensorler kendininkini kullanir."></div>
-    <div class="frow"><label>Kullanici Adi</label><input type="text" id="cfgUser" autocomplete="off"></div>
-    <div class="frow"><label>Sifre</label><input type="password" id="cfgPass" autocomplete="new-password"></div>
+    <h3>&#9881; Ayarlar</h3>
+    <h4>Veritabani baglantilari</h4>
+    <div class="cnote">Kaynak belirtilmeyen kartlar ve webhook'lar <b>main</b> baglantidan okunur (bugunku gibi).
+      Digerleri <code>TAKMA_AD.alan</code> adiyla: <code>LCS10.AKS</code>. <code>main.alan</code> ve
+      <code>base.alan</code> her zaman main'i gosterir. Webhook'ta istege bagli: <code>&amp;src=TAKMA_AD</code>.
+      Sifre ve token'lar sunucuda saklanir, bu ekrana geri gonderilmez (bos birakmak = degistirme).</div>
+    <div id="connList"></div>
+    <button class="btn sm" onclick="window.addConnRow()">+ Baglanti ekle</button>
+    <h4>Genel</h4>
     <div class="frow"><label>Canli Yenileme Periyodu (ms)</label><input type="number" id="cfgRefresh" min="250" step="250"></div>
     <div class="frow"><label>Alarm Ses Seviyesi (%) &mdash; yalnizca bu ekran</label>
       <input type="number" id="cfgVol" min="0" max="100" step="5"></div>
     <div id="mmsg"></div>
     <div class="mfoot">
       <button class="btn" onclick="window.closeSettings()">Iptal</button>
-      <button class="btn" onclick="window.testSettings()">Baglantiyi Test Et</button>
       <button class="btn" onclick="window.saveSettings()">Kaydet</button>
     </div>
   </div>
@@ -1727,12 +1979,15 @@ window.noDrag = function (card, el) {
    AYRILDIGI okunur. Hicbiri yoksa rozet de yoktur (genel ayar kullaniliyor). */
 window.srcTagHtml = function (s) {
   if (!s) return '';
+  var cn = window.connOf(s.sensor_id);
+  var conTag = (cn && cn !== 'main')
+    ? '<span class="srctag contag" title="' + window.esc('Baglanti: ' + cn) + '">' + window.esc(cn) + '</span>' : '';
   var bits = [];
   if (s.db) bits.push('db = ' + s.db);
   if (s.meas) bits.push('measurement = ' + s.meas);
   if (s.url) bits.push('sunucu = ' + s.url);
-  if (!bits.length) return '';
-  return '<span class="srctag" title="' +
+  if (!bits.length) return conTag;
+  return conTag + '<span class="srctag" title="' +
          window.esc('Bu kart genel ayar yerine kendi kaynagini kullaniyor:\n' + bits.join('\n')) +
          '">db</span>';
 };
@@ -1795,7 +2050,7 @@ window.makeSensorCard = function (s, isPreset) {
     ? '<span class="fxrow"><b>fx</b>' +
         '<input class="fxi" type="text" spellcheck="false" autocomplete="off" ' +
           'title="Duz sensor adi = InfluxDB alani.  &quot;=&quot; ile baslarsa formul." ' +
-          'placeholder="P1   ya da   =P1*2"></span>' +
+          'placeholder="P1  /  LCS10.AKS  /  =P1*2"></span>' +
       '<span class="fxv"></span>'
     : '';
 
@@ -1912,7 +2167,9 @@ window.fxPreview = function (card, text, selfId) {
     if (!window.validSid(text)) { set('gecersiz ad (izinli: A-Z a-z 0-9 _ . -)', 'bad'); return; }
     var clash = window.poolFind(text);
     if (clash && text !== selfId) { set('"' + text + '" zaten havuzda', 'bad'); return; }
-    set('InfluxDB alani: ' + text, 'ok');
+    var cn = window.connOf(text);
+    set('InfluxDB alani: ' + text + (cn && cn !== 'main' ? '  (baglanti: ' + cn + ')' : ''), 'ok');
+    window.nameCheck(card, [text]);
     return;
   }
 
@@ -1924,6 +2181,39 @@ window.fxPreview = function (card, text, selfId) {
   var ext = window.fxExternal(c.deps);
   set('tamam -- kullanilan: ' + (c.deps.length ? c.deps.join(', ') : 'yalnizca sabitler') +
       (ext.length ? '  (InfluxDB\'den: ' + ext.join(', ') + ')' : ''), 'ok');
+  if (ext.length) window.nameCheck(card, ext);
+};
+
+/* Ad kontrolu: yazilan ad secilen baglantida yoksa uyar, baska baglantida varsa
+   dogru yazimi oner. Sunucuya yazim durduktan 400 ms sonra BIR kez sorulur
+   (alan listeleri sunucuda 60 sn onbellekte). Engellemez: kart yine kaydedilebilir. */
+window.nameCheck = function (card, names) {
+  clearTimeout(card._nchk);
+  var token = (card._ntok = (card._ntok || 0) + 1);
+  card._nchk = setTimeout(function () {
+    fetch('/api/resolve?names=' + encodeURIComponent(names.join(',')))
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (token !== card._ntok) return;                    /* bu arada yeniden yazildi */
+        var out = card.querySelector('.fxv');
+        if (!out) return;
+        var warn = [];
+        Object.keys(j.names || {}).forEach(function (n) {
+          var r = j.names[n];
+          if (r.exists !== false) return;
+          var alt = (r.found_in || []).map(function (src) { return src === 'main' ? r.field : src + '.' + r.field; });
+          warn.push(n + ': ' + r.source + ' baglantisinda yok' +
+                    (alt.length ? ' -- ' + alt.join(' / ') + ' yazin' : ''));
+        });
+        var old = out.querySelector('.nwarn');
+        if (old) old.remove();
+        if (!warn.length) return;
+        var sp = document.createElement('span');
+        sp.className = 'nwarn';
+        sp.textContent = '  \u26A0 ' + warn.join('; ');
+        out.appendChild(sp);
+      }).catch(function () {});
+  }, 400);
 };
 
 /* ======================================================================================
@@ -2049,7 +2339,7 @@ window.makeDraftCard = function () {
     '<button class="xbtn" title="Vazgec">&#10005;</button>' +
     '<span class="fxrow"><b>fx</b>' +
       '<input class="fxi" type="text" spellcheck="false" autocomplete="off" ' +
-        'placeholder="P1   ya da   =P1*2" ' +
+        'placeholder="P1  /  LCS10.AKS  /  =P1*2" ' +
         'title="Duz ad yazarsaniz o InfluxDB alani olur. &quot;=&quot; ile formul girilir."></span>' +
     '<span class="fxv">sensor adi yazin, ya da = ile formul</span>';
 
@@ -4287,6 +4577,7 @@ window.connectWS = function () {
     if (msg.type === 'pool') window.applyPool(msg.sensors || []);
     /* preset listesi GLOBAL: baska bir PC preset kaydederse liste aninda tazelenir */
     else if (msg.type === 'materials') window.applyMaterials(msg.materials || {});
+    else if (msg.type === 'config') window.loadConns();
     else if (msg.type === 'presets') {
       window.PRESETS = msg.names || [];
       var sel = document.getElementById('presetSel');
@@ -5404,6 +5695,9 @@ window.HELP_RULES =
     '<code>&lt; &gt; &lt;= &gt;= == !=</code> sonucu 1 / 0.</li>' +
   '<li>Sensör adı doğrudan yazılır: <code>P1</code>. Özel karakterli ad köşeli parantezle: <code>[YAG-SIC]</code>. ' +
     'Havuzda kartı olmayan ad da kullanılabilir; InfluxDB\'den okunur.</li>' +
+  '<li><b>Birden fazla veritabanı:</b> <code>TAKMA_AD.alan</code> o bağlantıdan okur (<code>LCS10.AKS</code>, ' +
+    '<code>ACM.T3</code>). Önek yoksa ya da <code>main.</code> / <code>base.</code> ise main bağlantı. ' +
+    'Bağlantılar Ayarlar penceresinde tanımlanır. Ad o bağlantıda yoksa kartın altında uyarı çıkar.</li>' +
   '<li>Hesap kartları <code>CALC_&lt;AD&gt;</code> adıyla başka formüllerde kullanılır; kart adı değişince her yerde güncellenir.</li>' +
   '<li>Sabitler: <code>pi</code>, <code>e</code>. Fonksiyon adlarında büyük/küçük harf önemsiz.</li>' +
   '<li><b>Boş değer:</b> girdilerden biri boşsa (veri yok, aralık dışı, 0\'a bölme) sonuç boştur; ' +
@@ -5453,16 +5747,132 @@ window.closeHelp = function () { document.getElementById('helpMask').style.displ
 /* ======================================================================================
    14) SETTINGS MODAL
    ====================================================================================== */
+window.CONNS = [];          /* /api/config -> connections (sifresiz). Kart etiketleri ve ad kontrolu icin */
+
+window.loadConns = function () {
+  return fetch('/api/config').then(function (r) { return r.json(); }).then(function (c) {
+    window.CONNS = c.connections || [];
+    window.POOLSIG = '';                       /* kart etiketleri yeniden cizilsin */
+    window.renderPool(true);
+    return c;
+  }).catch(function () {});
+};
+
+/* 'LCS10.AKS' -> 'LCS10'; main ya da tanimsiz onek -> '' */
+window.connOf = function (sid) {
+  var i = String(sid || '').indexOf('.');
+  if (i <= 0) return '';
+  var head = sid.slice(0, i).toLowerCase();
+  if (head === 'main' || head === 'base') return 'main';
+  for (var k = 0; k < window.CONNS.length; k++) {
+    var c = window.CONNS[k];
+    if (c.nick && c.nick.toLowerCase() === head) return c.main ? 'main' : c.nick;
+  }
+  return '';
+};
+
+window.connRowHtml = function () {
+  return '<div class="crow">' +
+      '<label class="mainsel"><input type="radio" name="connMain" class="cmain"> main</label>' +
+      '<label>Takma ad<input class="cnick" type="text" maxlength="24" spellcheck="false" placeholder="ör. LCS10 (main icin istege bagli)"></label>' +
+      '<label class="narrow">Tur<select class="ckind"><option value="influx1">Influx 1</option><option value="influx2">Influx 2</option></select></label>' +
+      '<button class="btn sm cdel" title="Bu baglantiyi sil">&#10005;</button>' +
+    '</div>' +
+    '<div class="crow">' +
+      '<label>Adres<input class="curl" type="text" spellcheck="false" placeholder="http://10.10.2.6:8086"></label>' +
+      '<label class="narrow"><span class="dblab">Veritabani</span><input class="cdb" type="text" spellcheck="false" placeholder="lc_100"></label>' +
+      '<label class="narrow">Measurement<input class="cmeas" type="text" spellcheck="false" placeholder="telemetry"></label>' +
+    '</div>' +
+    '<div class="crow">' +
+      '<label class="v1">Kullanici<input class="cuser" type="text" autocomplete="off"></label>' +
+      '<label class="v1">Sifre<input class="cpass" type="password" autocomplete="new-password"></label>' +
+      '<label class="v2">Token<input class="ctok" type="password" autocomplete="new-password"></label>' +
+      '<button class="btn sm ctbtn">Test et</button><span class="ctest"></span>' +
+    '</div>';
+};
+
+window.syncConnRow = function (row) {
+  var v2 = row.querySelector('.ckind').value === 'influx2';
+  Array.prototype.forEach.call(row.querySelectorAll('.v1'), function (e) { e.style.display = v2 ? 'none' : ''; });
+  Array.prototype.forEach.call(row.querySelectorAll('.v2'), function (e) { e.style.display = v2 ? '' : 'none'; });
+  row.querySelector('.dblab').textContent = v2 ? 'Bucket' : 'Veritabani';
+  row.classList.toggle('ismain', row.querySelector('.cmain').checked);
+};
+
+window.addConnRow = function (c) {
+  c = c || { kind: 'influx1', measurement: 'telemetry' };
+  var list = document.getElementById('connList');
+  var row = document.createElement('div');
+  row.className = 'conn';
+  row.innerHTML = window.connRowHtml();
+  var q = function (k) { return row.querySelector(k); };
+  q('.cmain').checked = !!c.main;
+  q('.cnick').value = c.nick || '';
+  q('.ckind').value = c.kind === 'influx2' ? 'influx2' : 'influx1';
+  q('.curl').value = c.url || '';
+  q('.cdb').value = c.db || '';
+  q('.cmeas').value = c.measurement || 'telemetry';
+  q('.cuser').value = c.username || '';
+  row._had = { password: !!c.has_password, token: !!c.has_token };
+  q('.cpass').placeholder = c.has_password ? '(kayitli - degistirmek icin yazin)' : '';
+  q('.ctok').placeholder = c.has_token ? '(kayitli - degistirmek icin yazin)' : 'Influx 2 API token';
+  q('.ckind').addEventListener('change', function () { window.syncConnRow(row); });
+  q('.cmain').addEventListener('change', function () {
+    Array.prototype.forEach.call(list.querySelectorAll('.conn'), window.syncConnRow);
+  });
+  q('.cdel').addEventListener('click', function () {
+    if (q('.cmain').checked) { window.connMsg('main baglanti silinemez; once baska birini main yapin.', 'bad'); return; }
+    row.remove();
+  });
+  q('.ctbtn').addEventListener('click', function () { window.testConnRow(row); });
+  list.appendChild(row);
+  window.syncConnRow(row);
+  return row;
+};
+
+window.readConnRow = function (row) {
+  var q = function (k) { return row.querySelector(k); };
+  var c = {
+    main: q('.cmain').checked, nick: q('.cnick').value.trim(), kind: q('.ckind').value,
+    url: q('.curl').value.trim(), db: q('.cdb').value.trim(),
+    measurement: q('.cmeas').value.trim() || 'telemetry',
+    username: q('.cuser').value, password: q('.cpass').value, token: q('.ctok').value
+  };
+  return c;
+};
+
+window.testConnRow = function (row) {
+  var out = row.querySelector('.ctest');
+  out.className = 'ctest'; out.textContent = 'deneniyor...';
+  fetch('/api/connections/test', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(window.readConnRow(row))
+  }).then(function (r) { return r.json(); }).then(function (j) {
+    if (j.ok) {
+      out.className = 'ctest ' + (j.warning ? 'warn' : 'ok');
+      out.textContent = 'OK' + (j.version ? ' (InfluxDB ' + j.version + ')' : '') + (j.warning ? ' - ' + j.warning : '');
+    } else {
+      out.className = 'ctest bad';
+      out.textContent = 'HATA: ' + (j.error || 'bilinmeyen');
+    }
+  }).catch(function (e) { out.className = 'ctest bad'; out.textContent = 'HATA: ' + e.message; });
+};
+
+window.connMsg = function (t, cls) {
+  var m = document.getElementById('mmsg');
+  m.style.color = cls === 'bad' ? 'var(--bad)' : (cls === 'ok' ? 'var(--ok)' : 'var(--dim)');
+  m.textContent = t;
+};
+
 window.openSettings = function () {
   fetch('/api/config').then(function (r) { return r.json(); }).then(function (c) {
-    document.getElementById('cfgUrl').value = c.influx_url || '';
-    document.getElementById('cfgDb').value = c.db || '';
-    document.getElementById('cfgMeas').value = c.measurement || 'telemetry';
-    document.getElementById('cfgUser').value = c.username || '';
-    document.getElementById('cfgPass').value = c.password || '';
+    var list = document.getElementById('connList');
+    list.innerHTML = '';
+    (c.connections || []).forEach(function (x) { window.addConnRow(x); });
+    if (!list.children.length) window.addConnRow({ main: true });
     document.getElementById('cfgRefresh').value = c.refresh_ms || 1000;
     document.getElementById('cfgVol').value = Math.round(window.ALARM_VOL * 100);
-    document.getElementById('mmsg').textContent = '';
+    window.connMsg('');
     document.getElementById('mask').style.display = 'flex';
   }).catch(function (e) { window.showError('Ayarlar okunamadi: ' + e.message); });
 };
@@ -5470,13 +5880,10 @@ window.openSettings = function () {
 window.closeSettings = function () { document.getElementById('mask').style.display = 'none'; };
 
 window.collectSettings = function () {
+  var rows = document.querySelectorAll('#connList .conn');
   return {
-    influx_url: document.getElementById('cfgUrl').value.trim(),
-    db: document.getElementById('cfgDb').value.trim(),
-    measurement: document.getElementById('cfgMeas').value.trim() || 'telemetry',
-    username: document.getElementById('cfgUser').value,
-    password: document.getElementById('cfgPass').value,
-    refresh_ms: parseInt(document.getElementById('cfgRefresh').value, 10) || 1000
+    refresh_ms: parseInt(document.getElementById('cfgRefresh').value, 10) || 1000,
+    connections: Array.prototype.map.call(rows, window.readConnRow)
   };
 };
 
@@ -5487,28 +5894,25 @@ window.saveSettings = function () {
     window.ALARM_VOL = Math.max(0, Math.min(1, v / 100));
     try { localStorage.setItem('tbm_alarm_vol', String(window.ALARM_VOL)); } catch (e) {}
   }
-
   fetch('/api/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(window.collectSettings())
-  }).then(function (r) { return r.json(); }).then(function (c) {
+  }).then(function (r) {
+    return r.json().catch(function () { return {}; }).then(function (j) {
+      if (!r.ok) throw new Error(j.detail || ('HTTP ' + r.status));
+      return j;
+    });
+  }).then(function (c) {
     window.REFRESH = c.refresh_ms || 1000;
-    document.getElementById('mmsg').style.color = 'var(--ok)';
-    document.getElementById('mmsg').textContent = 'config.json kaydedildi.';
+    window.CONNS = c.connections || [];
+    window.POOLSIG = '';
+    window.connMsg('Kaydedildi.', 'ok');
     window.restartLiveTimers();
     window.refreshAll(true);
+    window.renderPool(true);
     setTimeout(window.closeSettings, 700);
-  }).catch(function (e) { window.showError('Ayarlar kaydedilemedi: ' + e.message); });
-};
-
-window.testSettings = function () {
-  var m = document.getElementById('mmsg');
-  m.style.color = 'var(--dim)'; m.textContent = 'Test ediliyor...';
-  fetch('/api/health').then(function (r) { return r.json(); }).then(function (j) {
-    m.style.color = j.ok ? 'var(--ok)' : 'var(--bad)';
-    m.textContent = j.ok ? ('Baglanti OK (' + (j.version || 'influxdb') + ')') : ('HATA: ' + j.error);
-  }).catch(function (e) { m.style.color = 'var(--bad)'; m.textContent = 'HATA: ' + e.message; });
+  }).catch(function (e) { window.connMsg('HATA: ' + e.message, 'bad'); });
 };
 
 /* ======================================================================================
@@ -5529,6 +5933,7 @@ window.boot = function () {
     window.CHARTS.forEach(function (C) { if (C && C.fitMode) window.fitSetMode(C, false); });
   });
   window.initMaterials();
+  window.loadConns();
   document.getElementById('helpQ').addEventListener('input', window.renderHelp);
   document.getElementById('helpMask').addEventListener('click', function (e) {
     if (e.target === this) window.closeHelp();          /* disariya tik kapatir */
@@ -5629,6 +6034,7 @@ class SensorIn(BaseModel):
     meas: Optional[str] = None         # measurement icin kisa takma ad
     influx_url: Optional[str] = None   # verilmezse genel ayardaki influx_url
     url: Optional[str] = None          # influx_url icin kisa takma ad
+    src: Optional[str] = None          # BAGLANTI takma adi (yoksa main): src=LCS10
 
     def resolved_influx(self) -> str:
         return (self.influx_name or self.sensor_id or "").strip()
@@ -5652,6 +6058,19 @@ class ConfigIn(BaseModel):
     username: Optional[str] = None
     password: Optional[str] = None
     refresh_ms: Optional[int] = None
+    connections: Optional[List[Dict[str, Any]]] = None     # TAM liste (biri main)
+
+
+class ConnTestIn(BaseModel):
+    nick: Optional[str] = ""
+    kind: Optional[str] = "influx1"
+    url: Optional[str] = ""
+    db: Optional[str] = ""
+    measurement: Optional[str] = "telemetry"
+    username: Optional[str] = ""
+    password: Optional[str] = ""
+    token: Optional[str] = ""
+    main: Optional[bool] = False
 
 
 def vendor_tags() -> str:
@@ -5762,13 +6181,18 @@ async def _add_sensor(sid: str, name: str, unit: str,
                       raw_expr: Any = KEEP, manual: Any = KEEP,
                       raw_db: Any = KEEP, raw_meas: Any = KEEP,
                       raw_url: Any = KEEP,
-                      raw_wmin: Any = KEEP, raw_wmax: Any = KEEP) -> Dict[str, Any]:
+                      raw_wmin: Any = KEEP, raw_wmax: Any = KEEP,
+                      src: str = "") -> Dict[str, Any]:
     """POST ve GET webhook'larinin ORTAK govdesi."""
     sid = (sid or "").strip()
     if not sid:
         raise HTTPException(status_code=400, detail="influx_name zorunludur.")
     if not valid_sensor(sid):
         raise HTTPException(status_code=400, detail="Gecersiz influx_name (izinli: A-Z a-z 0-9 _ . -)")
+    try:
+        sid = canonical_sid(sid, src or "")       # src=LCS10 -> 'LCS10.AKS'; main -> 'AKS'
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     name = (name or "").strip()
     unit = (unit or "").strip()
     expr = parse_expr(raw_expr)
@@ -5781,12 +6205,15 @@ async def _add_sensor(sid: str, name: str, unit: str,
                             parse_source(raw_url, is_url=True),
                             top=manual is True,
                             wmin=parse_limit(raw_wmin), wmax=parse_limit(raw_wmax))
-    await hub.broadcast(pool_payload())
+    await publish_pool()
     rec = next((s for s in state["pool_sensors"] if s["sensor_id"] == sid), {})
     eff_url, eff_db, eff_meas = sensor_source(sid)
+    conn, field = resolve_sid(sid)
     return {
         "ok": True, "created": created,
-        "influx_name": sid, "name": name, "unit": unit,
+        "influx_name": sid, "sensor_id": sid, "field": field,
+        "source": "main" if conn.get("main") else conn["nick"],
+        "name": name, "unit": unit,
         "min": rec.get("amin"), "max": rec.get("amax"),
         "wmin": rec.get("wmin"), "wmax": rec.get("wmax"),
         "expr": rec.get("expr"), "manual": rec.get("manual", False),
@@ -5812,6 +6239,7 @@ async def api_webhook(payload: SensorIn) -> JSONResponse:
         KEEP if payload.resolved_url() is None else payload.resolved_url(),
         KEEP if payload.wmin is None else payload.wmin,
         KEEP if payload.wmax is None else payload.wmax,
+        payload.src or "",
     ))
 
 
@@ -5833,8 +6261,13 @@ async def api_webhook_get(
     url: Optional[str] = None,
     wmin: Optional[str] = None,
     wmax: Optional[str] = None,
+    src: Optional[str] = None,
 ) -> JSONResponse:
-    """GOVDESIZ webhook -- her sey query string'de.
+    """GOVDESIZ webhook -- her sey query string'de. Parametrelerin SIRASI ve SAYISI
+       onemsizdir; verilmeyen alana dokunulmaz.
+
+       BAGLANTI (istege bagli): src=TAKMA_AD  -> kart 'TAKMA_AD.influx_name' olur ve o
+       baglantidan okunur. src yoksa (ya da src=main / base) main baglantisi kullanilir.
 
        http://SUNUCU:8989/api/webhook/sensor?influx_name=P1&name=Pompa&unit=Bar&min=0&max=250
 
@@ -5857,7 +6290,7 @@ async def api_webhook_get(
         KEEP if db is None else db,
         KEEP if (measurement is None and meas is None) else (measurement if measurement is not None else meas),
         KEEP if (influx_url is None and url is None) else (influx_url if influx_url is not None else url),
-        wmin, wmax,
+        wmin, wmax, src or "",
     ))
 
 
@@ -5884,7 +6317,7 @@ async def api_set_source(sensor_id: str,
                   parse_source(KEEP if db is None else db),
                   parse_source(KEEP if m is None else m),
                   parse_source(KEEP if u is None else u, is_url=True))
-    await hub.broadcast(pool_payload())
+    await publish_pool()
     rec = next((s for s in state["pool_sensors"] if s["sensor_id"] == sensor_id), {})
     eff_url, eff_db, eff_meas = sensor_source(sensor_id)
     return JSONResponse({
@@ -5909,52 +6342,88 @@ async def api_set_expr(sensor_id: str, expr: Optional[str] = None) -> JSONRespon
         rec["expr"] = parsed
         rec["manual"] = True
         rec["ts"] = time.time()
-        await hub.broadcast(pool_payload())
+        await publish_pool()
     return JSONResponse({"ok": True, "sensor_id": sensor_id, "expr": rec.get("expr"),
                          "sensors": state["pool_sensors"]})
 
 
+BULK_KEYS = ("influx_name", "sensor_id", "id", "name", "unit", "min", "max", "wmin", "wmax",
+             "db", "measurement", "meas", "influx_url", "url", "src", "expr")
+BULK_POSITIONAL = ("influx_name", "name", "unit", "min", "max", "db", "measurement", "influx_url")
+_BULK_KV = re.compile(r"^\s*([A-Za-z_]+)\s*=(.*)$", re.S)
+
+
+def parse_bulk_entry(chunk: str) -> Dict[str, str]:
+    """Toplu webhook'taki TEK kayit. Iki yazim:
+       ISIMLI (sira ve sayi serbest):  src=LCS10|influx_name=AKS|unit=Bar|max=250
+       SIRALI (eski, sira zorunlu):    AKS|Aks Basinci|Bar|0|250|db|measurement|influx_url
+       Bir kayitta en az bir 'anahtar=' varsa kayit ISIMLI sayilir."""
+    parts = chunk.split("|")
+    named = [(_BULK_KV.match(p), p) for p in parts]
+    if any(m and m.group(1).lower() in BULK_KEYS for m, _ in named):
+        out: Dict[str, str] = {}
+        for m, raw in named:
+            if not raw.strip():
+                continue
+            if not m or m.group(1).lower() not in BULK_KEYS:
+                raise ValueError("bilinmeyen alan: '{0}' (izinli: {1})".format(raw.strip(), ", ".join(BULK_KEYS)))
+            out[m.group(1).lower()] = m.group(2).strip()
+        return out
+    return {k: v.strip() for k, v in zip(BULK_POSITIONAL, parts)}
+
+
 @app.get("/api/webhook/sensors")
 async def api_webhook_get_bulk(s: str = "", replace: int = 0) -> JSONResponse:
-    """TEK URL ile COKLU sensor ekleme. Alanlar '|', kayitlar ',' ile ayrilir:
+    """TEK URL ile COKLU sensor ekleme. Kayitlar ',' ile, alanlar '|' ile ayrilir.
 
+       ONERILEN -- ISIMLI alanlar (sira ve sayi serbest, verilmeyen alana dokunulmaz):
+       /api/webhook/sensors?s=influx_name=P1|name=Pompa|unit=Bar|max=250,src=LCS10|influx_name=AKS
+       Alanlar: influx_name name unit min max wmin wmax src db measurement influx_url expr
+
+       ESKI -- SIRALI (geriye uyum; sira zorunlu, sondakiler atlanabilir):
        /api/webhook/sensors?s=P1|Pompa Basinci|Bar|0|250,T3|Yag Sicakligi|C|-10|120
-
        Sira: influx_name | name | unit | min | max | db | measurement | influx_url
-       (sondakiler atlanabilir). db/measurement/influx_url verilmezse o sensor
-       icin GENEL AYAR kullanilir; ucu birbirinden bagimsizdir:
-       /api/webhook/sensors?s=P1|Pompa|Bar|0|250|hat2,T3|Sicaklik|C|||press
        replace=1 verilirse havuz once tamamen temizlenir."""
     if replace:
         state["pool_sensors"] = []
     added: List[str] = []
     skipped: List[str] = []
+    errors: List[str] = []
     for chunk in (s or "").split(","):
         chunk = chunk.strip()
         if not chunk:
             continue
-        parts = [p.strip() for p in chunk.split("|")]
-        sid = parts[0] if parts else ""
-        if not valid_sensor(sid):
+        sid = ""
+        try:
+            f = parse_bulk_entry(chunk)
+            sid = (f.get("influx_name") or f.get("sensor_id") or f.get("id") or "").strip()
+            if not valid_sensor(sid):
+                raise ValueError("gecersiz ya da eksik influx_name")
+            sid = canonical_sid(sid, f.get("src", ""))
+        except ValueError as exc:
             skipped.append(sid or chunk)
+            errors.append("{0}: {1}".format(chunk, exc))
             continue
+        get = lambda k: f[k] if k in f else KEEP      # noqa: E731  (verilmeyen = dokunma)
+        meas = f.get("measurement", f.get("meas"))
+        url = f.get("influx_url", f.get("url"))
+        expr = parse_expr(get("expr"))
         upsert_sensor(
-            sid,
-            parts[1] if len(parts) > 1 else "",
-            parts[2] if len(parts) > 2 else "",
-            parse_limit(parts[3]) if len(parts) > 3 else KEEP,
-            parse_limit(parts[4]) if len(parts) > 4 else KEEP,
-            KEEP, KEEP,
-            parse_source(parts[5]) if len(parts) > 5 else KEEP,
-            parse_source(parts[6]) if len(parts) > 6 else KEEP,
-            parse_source(parts[7], is_url=True) if len(parts) > 7 else KEEP,
+            sid, f.get("name", ""), f.get("unit", ""),
+            parse_limit(get("min")), parse_limit(get("max")),
+            expr, True if (expr is not KEEP and expr) else KEEP,
+            parse_source(get("db")),
+            parse_source(KEEP if meas is None else meas),
+            parse_source(KEEP if url is None else url, is_url=True),
+            wmin=parse_limit(get("wmin")), wmax=parse_limit(get("wmax")),
         )
         added.append(sid)
-    await hub.broadcast(pool_payload())
-    return JSONResponse({
-        "ok": True, "added": added, "skipped": skipped,
-        "count": len(state["pool_sensors"]), "sensors": state["pool_sensors"],
-    })
+    await publish_pool()
+    body = {"ok": not errors, "added": added, "skipped": skipped,
+            "count": len(state["pool_sensors"]), "sensors": state["pool_sensors"]}
+    if errors:
+        body["errors"] = errors
+    return JSONResponse(body)
 
 
 @app.get("/api/sensors/{sensor_id}/limits")
@@ -5975,7 +6444,7 @@ async def api_set_limits(sensor_id: str,
         raise HTTPException(status_code=404, detail="Sensor havuzda yok.")
     upsert_sensor(sensor_id, "", "", parse_limit(min), parse_limit(max),
                   wmin=parse_limit(wmin), wmax=parse_limit(wmax))
-    await hub.broadcast(pool_payload())
+    await publish_pool()
     rec = next((s for s in state["pool_sensors"] if s["sensor_id"] == sensor_id), {})
     return JSONResponse({"ok": True, "sensor_id": sensor_id,
                          "min": rec.get("amin"), "max": rec.get("amax"),
@@ -5994,6 +6463,11 @@ async def api_bulk_sensors(payload: BulkSensorsIn) -> JSONResponse:
         if not valid_sensor(sid):
             skipped.append(sid)
             continue
+        try:
+            sid = canonical_sid(sid, item.src or "")
+        except ValueError:
+            skipped.append(sid)
+            continue
         expr = parse_expr(item.expr)
         upsert_sensor(sid, (item.name or "").strip(), (item.unit or "").strip(),
                       parse_limit(item.min), parse_limit(item.max), expr,
@@ -6003,7 +6477,7 @@ async def api_bulk_sensors(payload: BulkSensorsIn) -> JSONResponse:
                       parse_source(KEEP if item.resolved_url() is None else item.resolved_url(),
                                    is_url=True),
                       wmin=parse_limit(item.wmin), wmax=parse_limit(item.wmax))
-    await hub.broadcast(pool_payload())
+    await publish_pool()
     return JSONResponse({"ok": True, "sensors": state["pool_sensors"], "skipped": skipped})
 
 
@@ -6011,7 +6485,7 @@ async def api_bulk_sensors(payload: BulkSensorsIn) -> JSONResponse:
 async def api_delete_sensor(sensor_id: str) -> JSONResponse:
     before = len(state["pool_sensors"])
     state["pool_sensors"] = [s for s in state["pool_sensors"] if s["sensor_id"] != sensor_id]
-    await hub.broadcast(pool_payload())
+    await publish_pool()
     return JSONResponse({
         "ok": True,
         "removed": before - len(state["pool_sensors"]),
@@ -6033,7 +6507,7 @@ async def api_order_sensors(ids: str = "") -> JSONResponse:
             head.append(rec)
     tail = [s for s in state["pool_sensors"] if s["sensor_id"] in by_id]
     state["pool_sensors"] = head + tail
-    await hub.broadcast(pool_payload())
+    await publish_pool()
     return JSONResponse({"ok": True, "sensors": state["pool_sensors"]})
 
 
@@ -6074,14 +6548,14 @@ async def api_rename_sensor(sensor_id: str, payload: RenameIn) -> JSONResponse:
         parsed = parse_expr(text)
         if other is not None and parsed is not KEEP:
             other["expr"] = parsed
-    await hub.broadcast(pool_payload())
+    await publish_pool()
     return JSONResponse({"ok": True, "sensor_id": new_id, "sensors": state["pool_sensors"]})
 
 
 @app.post("/api/sensors/clear")
 async def api_clear_sensors() -> JSONResponse:
     state["pool_sensors"] = []
-    await hub.broadcast(pool_payload())
+    await publish_pool()
     return JSONResponse({"ok": True, "sensors": []})
 
 
@@ -6109,7 +6583,7 @@ async def api_mock_trigger() -> JSONResponse:
         sid = "MOCK_AUX_" + str(random.randint(100, 999))
         upsert_sensor(sid, "Yardimci Kanal", "V")
         added.append(sid)
-    await hub.broadcast(pool_payload())
+    await publish_pool()
     return JSONResponse({"ok": True, "added": added, "sensors": state["pool_sensors"]})
 
 
@@ -6117,14 +6591,124 @@ async def api_mock_trigger() -> JSONResponse:
 
 @app.get("/api/config")
 async def api_get_config() -> JSONResponse:
-    return JSONResponse(CONFIG)
+    """Sifre ve token'lar GONDERILMEZ (has_password / has_token)."""
+    return JSONResponse(public_config())
 
 
 @app.post("/api/config")
 async def api_set_config(payload: ConfigIn) -> JSONResponse:
     global CONFIG
-    CONFIG = save_config({k: v for k, v in payload.dict().items() if v is not None})
-    return JSONResponse(CONFIG)
+    data = {k: getattr(payload, k, None) for k in
+            ("influx_url", "db", "measurement", "username", "password", "refresh_ms", "connections")}
+    data = {k: v for k, v in data.items() if v is not None}
+    try:
+        CONFIG = save_config(data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _FIELD_CACHE.clear()
+    await hub.broadcast({"type": "config"})
+    return JSONResponse(public_config())
+
+
+DBRP_HINT = ("Influx 2 bu bucket'i InfluxQL ile tanimiyor. PLC PC'de bir kez: "
+             "influx v1 dbrp create --db {db} --rp autogen --bucket-id <BUCKET_ID> --default")
+
+
+@app.post("/api/connections/test")
+async def api_conn_test(payload: ConnTestIn) -> JSONResponse:
+    """Bir baglantiyi KAYDETMEDEN dener: /ping + 'SHOW MEASUREMENTS' (kimlik bilgisiyle).
+       Bos sifre/token, ayni takma adla kayitli baglantininkiyle denenir."""
+    c = _norm_conn({k: getattr(payload, k, None) for k in
+                    ("nick", "kind", "url", "db", "measurement", "username", "password", "token")})
+    prev = conn_by_nick(c["nick"]) if c["nick"] else (main_conn() if payload.main else None)
+    for key in ("password", "token"):
+        if not c[key] and prev is not None:
+            c[key] = prev.get(key, "")
+    out: Dict[str, Any] = {"ok": False, "url": c["url"], "db": c["db"], "kind": c["kind"]}
+    if not c["url"]:
+        out["error"] = "Adres (URL) bos."
+        return JSONResponse(out)
+    ping = await _ping(c["url"])
+    out["version"] = ping.get("version", "")
+    if not ping.get("ok"):
+        out["error"] = "Sunucuya ulasilamadi: " + str(ping.get("error") or ping.get("status"))
+        return JSONResponse(out)
+    try:
+        resp = await http_client().get(c["url"] + "/query", params={"db": c["db"], "q": "SHOW MEASUREMENTS"},
+                                       **auth_kwargs(c))
+        if resp.status_code in (401, 403):
+            out["error"] = "Yetki reddedildi ({0}): {1} hatali/eksik.".format(
+                resp.status_code, "token" if c["kind"] == "influx2" else "kullanici adi / sifre")
+            return JSONResponse(out)
+        data = resp.json()
+        res = (data.get("results") or [{}])[0]
+        err = res.get("error") or data.get("error") or (data.get("message") if resp.status_code >= 400 else None)
+        if err:
+            msg = str(err)
+            if c["kind"] == "influx2" and ("not found" in msg.lower() or "dbrp" in msg.lower()):
+                msg += " -- " + DBRP_HINT.format(db=c["db"])
+            out["error"] = msg
+            return JSONResponse(out)
+        meas = [v[0] for blk in (res.get("series") or []) for v in (blk.get("values") or [])]
+        out["measurements"] = meas[:50]
+        out["has_measurement"] = c["measurement"] in meas
+        out["ok"] = True
+        if not out["has_measurement"]:
+            out["warning"] = "'{0}' measurement'i bu veritabaninda yok.".format(c["measurement"])
+    except Exception as exc:
+        out["error"] = "{0}: {1}".format(type(exc).__name__, exc)
+    return JSONResponse(out)
+
+
+# Ad kontrolu icin alan listesi onbellegi: (url, db, meas) -> (zaman, set(alan))
+_FIELD_CACHE: Dict[Tuple[str, str, str], Tuple[float, Any]] = {}
+FIELD_TTL = 60.0
+
+
+async def fields_of(url: str, db: str, meas: str) -> Optional[set]:
+    key = (url, db, meas)
+    hit = _FIELD_CACHE.get(key)
+    if hit and time.time() - hit[0] < FIELD_TTL:
+        return hit[1]
+    try:
+        raw = await influx_query('SHOW FIELD KEYS FROM "{0}"'.format(meas), url, db)
+        res = (raw.get("results") or [{}])[0]
+        if res.get("error"):
+            raise RuntimeError(res["error"])
+        names = {v[0] for blk in (res.get("series") or []) for v in (blk.get("values") or [])}
+    except Exception:
+        names = None                                   # bilinmiyor (sunucu yok vb.)
+    _FIELD_CACHE[key] = (time.time(), names)
+    return names
+
+
+@app.get("/api/resolve")
+async def api_resolve(names: str = "") -> JSONResponse:
+    """Ad kontrolu: her ad hangi baglantiya gidiyor, orada var mi, yoksa nerede var.
+       exists: true / false / null (sunucuya ulasilamadi)."""
+    out: Dict[str, Any] = {}
+    for name in [n.strip() for n in names.split(",") if n.strip()][:50]:
+        if not valid_sensor(name):
+            continue
+        conn, field = resolve_sid(name)
+        rec = {"source": "main" if conn.get("main") else conn["nick"], "field": field,
+               "exists": None, "found_in": []}
+        if field.startswith("MOCK_"):
+            rec["exists"] = True
+            out[name] = rec
+            continue
+        url, db, meas = sensor_source(name)
+        got = await fields_of(url, db, meas)
+        rec["exists"] = None if got is None else (field in got)
+        if rec["exists"] is False:
+            for c in all_conns():
+                if c is conn or (c["url"] == conn["url"] and c["db"] == conn["db"]):
+                    continue
+                other = await fields_of(c["url"], c["db"], c["measurement"])
+                if other and field in other:
+                    rec["found_in"].append("main" if c.get("main") else c["nick"])
+        out[name] = rec
+    return JSONResponse({"names": out})
 
 
 async def _ping(root: str) -> Dict[str, Any]:
@@ -6146,15 +6730,25 @@ async def api_health() -> JSONResponse:
        durum cubugu bunu gorebilir."""
     main_url = str(CONFIG["influx_url"]).rstrip("/")
     extra = []
+    names = {}
+    for c in extra_conns():
+        if c["url"] and c["url"] != main_url and c["url"] not in extra:
+            extra.append(c["url"])
+            names[c["url"]] = c["nick"]
     for s in state["pool_sensors"]:
         u = str(s.get("url") or "").rstrip("/")
         if u and u != main_url and u not in extra:
             extra.append(u)
 
     primary = await _ping(main_url)
+    primary["nick"] = CONFIG.get("main_nick") or "main"
     body: Dict[str, Any] = dict(primary)
     if extra:
-        others = [await _ping(u) for u in extra]
+        others = []
+        for u in extra:
+            r = await _ping(u)
+            r["nick"] = names.get(u, "")
+            others.append(r)
         body["sources"] = [primary] + others
         body["all_ok"] = all(x.get("ok") for x in body["sources"])
     body["app_version"] = APP_VERSION          # "version" alani InfluxDB'nin surumu
@@ -6293,8 +6887,8 @@ async def api_data(sensors: str = "", range: str = "5m", fine: int = 0) -> JSONR
         return JSONResponse({"t": [], "series": {}, "interval": interval, "base_interval": fmt_interval(base_ms),
                              "fine": fine_level, "range": range_key, "points": 0})
 
-    real = [s for s in requested if not s.startswith("MOCK_")]
-    mocks = [s for s in requested if s.startswith("MOCK_")]
+    real = [s for s in requested if not field_of(s).startswith("MOCK_")]
+    mocks = [s for s in requested if field_of(s).startswith("MOCK_")]
 
     out_t: List[float] = []
     out_series: Dict[str, List[Optional[float]]] = {s: [] for s in requested}
@@ -6404,8 +6998,8 @@ async def api_last(sensors: str = "") -> JSONResponse:
     values: Dict[str, Optional[float]] = {s: None for s in requested}
     error: Optional[str] = None
 
-    real = [s for s in requested if not s.startswith("MOCK_")]
-    for sid in (s for s in requested if s.startswith("MOCK_")):
+    real = [s for s in requested if not field_of(s).startswith("MOCK_")]
+    for sid in (s for s in requested if field_of(s).startswith("MOCK_")):
         gen = mock_series(sid, 10, 1.0)
         values[sid] = gen["v"][-1] if gen["v"] else None
 
@@ -6413,7 +7007,7 @@ async def api_last(sensors: str = "") -> JSONResponse:
         # /api/data ile ayni kaynak gruplamasi: her (url, db, measurement) icin bir sorgu
         errors: List[str] = []
         for (src_url, src_db, src_meas), sids in group_by_source(real).items():
-            selects = ", ".join('last("{0}") AS "{0}"'.format(s) for s in sids)
+            selects = ", ".join('last("{0}") AS "{1}"'.format(field_of(s), s) for s in sids)
             query = 'SELECT {sel} FROM "{meas}" WHERE time > now() - 10m'.format(
                 sel=selects, meas=src_meas)
             try:

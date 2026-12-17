@@ -4,6 +4,9 @@ fastapi/pydantic/httpx/uvicorn icin asgari shim'ler kurulur; main.py'nin kendi
 route tablosu stdlib http.server uzerinden servis edilir.  Boylece gomulu
 arayuz (INDEX_HTML) gercek uc noktalarla tarayicida test edilebilir."""
 import sys, types, json, asyncio, inspect, typing, re, os
+import tempfile
+# Testler gercek kart dosyasini (pool.json) okumasin / yazmasin: her calistirma bos havuzla baslar
+os.environ.setdefault("BENCHMONITOR_POOL_FILE", os.path.join(tempfile.mkdtemp(), "pool.json"))
 from urllib.parse import urlparse, parse_qs
 
 # ----------------------------------------------------------------- SHIM: pydantic

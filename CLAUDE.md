@@ -28,11 +28,21 @@ Endüstriyel test tezgâhı için canlı izleme paneli. Tek dosya: `main.py` (~4
 | 8 | FASTAPI APP: tüm uç noktalar | 4211 |
 | 9 | ENTRYPOINT: dosya loglama (donmuş mod) + `uvicorn.run(..., port=get_port())` | 4960 |
 
+## Veritabanı bağlantıları (birden fazla InfluxDB, Influx 1 ve 2)
+
+- **main** bağlantı eski alanlarda (`influx_url`, `db`, `measurement`, `username`, `password`) + `main_nick` (isteğe bağlı), `main_kind` (`influx1`|`influx2`), `token`. **Ek bağlantılar** `CONFIG["connections"]`: `{nick, kind, url, db, measurement, username, password, token}`. Ayarlar penceresi tam listeyi (biri `main: true`) gönderir; `apply_connections` doğrular (takma ad `^[A-Za-z][A-Za-z0-9_]{0,23}$`, `main`/`base` ayrılmış, tekrar yok, tam bir main) ve main'i eski alanlara yazar.
+- **Ad çözümleme** `resolve_sid(sid)` → (bağlantı, alan): `LCS10.AKS` → LCS10/AKS; `main.X`, `base.X`, main'in takma adı → main; önek tanımlı bir takma ad değilse ad olduğu gibi main'de aranır (noktalı eski adlar bozulmaz). `field_of`, `sensor_source` buna dayanır; sorguda `last("AKS") AS "LCS10.AKS"`.
+- **Kart kimliği** `canonical_sid(ad, src)`: main → öneksiz (`AKS`), diğerleri `TAKMA.alan`. Webhook'ta isteğe bağlı `src=` (bilinmeyen → 400). Kartta bağlantı etiketi (`.contag`).
+- **Kimlik bilgisi**: `influx_query(q, url, db)` imzası aynı (testler buna bağlı); kullanıcı/şifre ya da Influx 2 `Authorization: Token` `conn_for(url, db)` ile bulunur. Influx 2 v1 uyumluluk ucu `/query` kullanılır → bucket için DBRP eşlemesi gerekir; `POST /api/connections/test` (ping + `SHOW MEASUREMENTS`) eksikse komutu söyler.
+- **Şifre/token tarayıcıya gitmez**: `GET /api/config` → `has_password`/`has_token`; boş gönderilen eski değeri korur, `clear_password`/`clear_token` siler.
+- **Ad uyarısı**: `GET /api/resolve?names=` (alan listesi `SHOW FIELD KEYS`, 60 sn önbellek) → yoksa kartın altında "X: main bağlantısında yok -- LCS10.X yazın" (`nameCheck`, engellemez).
+- **Kartlar diske kaydedilir**: `pool.json` (veri klasörü; `BENCHMONITOR_POOL_FILE` ile değişir, testler geçici dosya kullanır). Her değişiklik `publish_pool()` (kaydet + WS yayını); açılışta `load_pool()`.
+
 ## Ayarlar (`config.json`, `main.py` yanında)
 
 `influx_url` (varsayılan `http://10.10.2.6:8086`), `db` (`lc_100`), `measurement` (`telemetry`), `username`, `password`, `refresh_ms` (min 250).
 Arayüzde "InfluxDB Bağlantı Ayarları" penceresinden değiştirilir. Bunlar **varsayılan** değerlerdir: her sensör kendi `influx_url` / `db` / `measurement` değerini taşıyabilir (üçü birbirinden bağımsız; boş olan genel ayardan gelir).
-`config.json`, `presets.json` ve `materials.json` **asla repoya girmemeli** (şifre içerebilir) → `.gitignore`'da.
+`config.json`, `presets.json`, `materials.json` ve `pool.json` **asla repoya girmemeli** (şifre içerebilir) → `.gitignore`'da.
 
 ## Sorgular
 
@@ -45,7 +55,7 @@ Arayüzde "InfluxDB Bağlantı Ayarları" penceresinden değiştirilir. Bunlar *
 ## Önemli uç noktalar
 
 - `GET /api/webhook/sensor?influx_name=P1&name=Pompa&unit=Bar&min=0&max=250[&db=..&measurement=..&influx_url=..&expr=..]` (gövdesiz, tarayıcıdan yazılabilir; parametre sırası önemsiz). Boş değer (`db=`) o geçersiz kılmayı kaldırır.
-- `GET /api/webhook/sensors?s=P1|Pompa|Bar|0|250|db|meas|url,...` (pipe formatı, **sıra zorunlu**: `influx_name|name|unit|min|max|db|measurement|influx_url`).
+- `GET /api/webhook/sensors?s=...` toplu: **isimli** (önerilen, sıra/sayı serbest) `influx_name=P1|unit=Bar|src=LCS10|wmax=9`; bilinmeyen alan → kayıt atlanır + `errors`. **Eski sıralı** yazım (`P1|Pompa|Bar|0|250|db|meas|url`) geriye uyum için çalışır (`parse_bulk_entry`). Tekli webhook zaten sıra/sayı bağımsız; `src=` her ikisinde de var.
 - `/api/sensors/{id}/limits`, `/source`, `/expr`, `/rename` (POST JSON `{to,name,unit,expr,exprs}`: kimliği yerinde değiştirir, sıra/eşik/kaynak korunur; `exprs` = aynı istekte güncellenecek diğer formüller); `/api/sensors/order?ids=A,B,C` (sol panel sırası); `/api/sensors/bulk`, `/clear`; `/api/presets*`; `/api/config`; `/api/health`; `/ws`.
 
 ## Sol panel (kart havuzu)
@@ -104,8 +114,8 @@ Formülde havuzda kartı **olmayan** bir ad (ör. `=P1 - P9`) hata değildir: In
 Ortamda FastAPI olmadığında çalışsın diye shim'ler kullanıldı:
 - `serve_test.py`: fastapi/pydantic/httpx/uvicorn için asgari shim kurar, **gerçek** `main.py`'yi stdlib http.server ile 8989'da servis eder. `python tests/serve_test.py [port]`
 - `stub.py`: arayüzü test etmek için sahte (eski) sunucu; `serve_test.py` tercih edin.
-- Python birim testleri: `python tests/test_backend.py` (95 test), `python tests/test_source.py` (47 test), `python tests/test_version.py` (8; geçici git deposunda gün sınırı / dal commit'leri). Son durum: hepsi geçiyor.
-- Tarayıcı testleri (Node + Playwright, sunucu 8989'da açık olmalı): `test_ui.js`, `test_fx.js` (126), `test_ma.js` (34), `test_alarm_regress.js` (25), `test_pool_order.js` (20, sıralama / yeni kart üstte / havuz dışı sensör / preset sırası), `test_alarm2.js` (39; iki kademe + `r1233zde_satTemp`), `test_fit.js` (27; eğim/eğri aracı, gerçek fare tıklamalarıyla), `test_help.js` (32; yardım penceresi + filtreler + `satPre` + sürüm gösterimi; `BENCHMONITOR_VERSION=x serve_test.py` + `EXPECT_VERSION=x`), `test_materials.js` (31; WebSocket kontrolü olduğu için **gerçek** `python main.py` ile çalıştırın, shim WS desteklemez), `test.js`. Bilinen: `test_ui.js` alarm bölümü değerleri `/api/test/force` ile zorlar; bu uç yalnızca `stub.py`'de var, `serve_test.py` ile o bölüm rastgele MOCK dalgalarıyla koşar ve sonuç her çalıştırmada değişir (deterministik karşılıkları: `test_alarm_regress.js`, `test_alarm2.js`). `test.js` 7. bölümde önceden beri kalan hata var. `shot*.js` ekran görüntüsü alır → `tests/out/`.
+- Python birim testleri: `python tests/test_backend.py` (95 test), `python tests/test_source.py` (47 test), `python tests/test_version.py` (8; geçici git deposunda gün sınırı / dal commit'leri), `python tests/test_conn.py` (47; çoklu bağlantı, sahte HTTP istemcisiyle). Son durum: hepsi geçiyor.
+- Tarayıcı testleri (Node + Playwright, sunucu 8989'da açık olmalı): `test_ui.js`, `test_fx.js` (126), `test_ma.js` (34), `test_alarm_regress.js` (25), `test_pool_order.js` (20, sıralama / yeni kart üstte / havuz dışı sensör / preset sırası), `test_alarm2.js` (39; iki kademe + `r1233zde_satTemp`), `test_fit.js` (27; eğim/eğri aracı, gerçek fare tıklamalarıyla), `test_conn_ui.js` (18; Ayarlar'da bağlantı, token gizliliği, `src=` kartları, ad uyarısı), `test_help.js` (32; yardım penceresi + filtreler + `satPre` + sürüm gösterimi; `BENCHMONITOR_VERSION=x serve_test.py` + `EXPECT_VERSION=x`), `test_materials.js` (31; WebSocket kontrolü olduğu için **gerçek** `python main.py` ile çalıştırın, shim WS desteklemez), `test.js`. Bilinen: `test_ui.js` alarm bölümü değerleri `/api/test/force` ile zorlar; bu uç yalnızca `stub.py`'de var, `serve_test.py` ile o bölüm rastgele MOCK dalgalarıyla koşar ve sonuç her çalıştırmada değişir (deterministik karşılıkları: `test_alarm_regress.js`, `test_alarm2.js`). `test.js` 7. bölümde önceden beri kalan hata var. `shot*.js` ekran görüntüsü alır → `tests/out/`.
 - `demo_queries.py`: P1/T3/N5 için üretilen InfluxQL sorgularını yazdırır (InfluxDB'ye bağlanmaz).
 
 Gerçek FastAPI kuruluysa doğrudan `python main.py` ile de test edilebilir.

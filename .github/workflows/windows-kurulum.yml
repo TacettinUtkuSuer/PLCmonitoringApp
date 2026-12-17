@@ -26,6 +26,7 @@ jobs:
       - run: python tests/test_backend.py
       - run: python tests/test_source.py
       - run: python tests/test_version.py
+      - run: python tests/test_conn.py
 
   build:
     needs: test
