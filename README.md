@@ -1,33 +1,61 @@
 # Bench Monitor
 
-Endustriyel test tezgahi icin canli izleme paneli (FastAPI + InfluxDB 1.x + gomulu arayuz).
+[![Son sürümü indir](https://img.shields.io/github/v/release/TacettinUtkuSuer/PLCmonitoringApp?label=Son%20s%C3%BCr%C3%BCm%C3%BC%20indir&style=for-the-badge&color=2ea44f)](https://github.com/TacettinUtkuSuer/PLCmonitoringApp/releases/latest)
 
-## Calistirma
+**Kurulum:** yukarıdaki düğme → açılan sayfada `kur-<sürüm>.exe` → çift tıklayın. Eskisini kaldırmadan
+üzerine kurun; ayarlar, presetler, malzemeler ve kartlar korunur. Tüm sürümler:
+[Releases](https://github.com/TacettinUtkuSuer/PLCmonitoringApp/releases).
+
+Endüstriyel test tezgâhı için canlı izleme paneli (FastAPI + InfluxDB 1.x / 2.x + gömülü arayüz).
+
+## Çalıştırma (geliştirme)
 
 ```
 pip install -r requirements.txt
 python main.py
 ```
 
-Tarayicida: http://localhost:8989 (agdaki diger PC'lerden `http://<pc-ip>:8989`).
-InfluxDB ayarlari arayuzdeki ayarlar penceresinden yapilir ve `config.json` dosyasina kaydedilir.
+Tarayıcıda: http://localhost:8989 (ağdaki diğer PC'lerden `http://<pc-ip>:8989`).
+
+## Veritabanı bağlantıları
+
+Ayarlar penceresinde birden fazla InfluxDB bağlantısı (Influx 1 ya da 2) tanımlanır; biri **main** olur.
+
+| Ad | Nereden okunur |
+|---|---|
+| `AKS` | main bağlantı |
+| `LCS10.AKS` | `LCS10` takma adlı bağlantı |
+| `main.AKS`, `base.AKS` | main bağlantı |
+
+## Webhook
+
+Parametrelerin sırası ve sayısı önemsizdir; verilmeyen alana dokunulmaz.
+
+```
+/api/webhook/sensor?influx_name=P1&name=Pompa&unit=Bar&min=0&max=250
+/api/webhook/sensor?influx_name=AKS&src=LCS10          (istege bagli baglanti -> kart LCS10.AKS)
+/api/webhook/sensors?s=influx_name=P1|unit=Bar,src=LCS10|influx_name=AKS|wmax=9
+```
+
+Eski sıralı toplu yazım (`P1|Pompa|Bar|0|250`) de çalışmaya devam eder.
 
 ## Windows kurulumu
 
-`derle.bat` -> `Output\kur.exe` (Python 3.11 + Inno Setup 6 gerekir) ya da GitHub Actions artifact'i.
-Kurulum servisi (`BenchMonitor`) kaydeder ve baslatir; veri `C:\ProgramData\BenchMonitor`.
-Port kurulumda sorulur (varsayilan 8989); degistirmek icin `kur.exe` yeniden calistirilir.
-Gelistirmede: `BENCHMONITOR_PORT=9000 python main.py`.
+`derle.bat` -> `Output\kur-<sürüm>.exe` (Python 3.11 + Inno Setup 6 gerekir) ya da yukarıdaki Releases.
+Kurulum servisi (`BenchMonitor`) kaydeder ve başlatır; veri `C:\ProgramData\BenchMonitor`.
+Port kurulumda sorulur (varsayılan 8989).
 
 ## Testler
 
 ```
 python tests/test_backend.py
 python tests/test_source.py
+python tests/test_conn.py
+python tests/test_version.py
 ```
 
-Tarayici testleri icin Node + Playwright ve 8989'da calisan sunucu gerekir (`python tests/serve_test.py`).
+Tarayıcı testleri için Node + Playwright ve 8989'da çalışan sunucu gerekir (`python tests/serve_test.py`).
 
-## Gelistirici / AI notlari
+## Geliştirici / AI notları
 
-Mimari, uc noktalar ve siradaki isler (Windows paketleme) icin `CLAUDE.md`.
+Mimari, uç noktalar ve kurallar için `CLAUDE.md`.

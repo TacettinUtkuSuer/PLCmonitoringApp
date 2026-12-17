@@ -3,6 +3,8 @@
 fastapi/pydantic/httpx/uvicorn icin asgari shim'ler kurulur, sonra main.py
 normal sekilde import edilir ve uc nokta fonksiyonlari dogrudan cagrilir."""
 import sys, types, json, asyncio, inspect, os
+import tempfile
+os.environ.setdefault("BENCHMONITOR_POOL_FILE", os.path.join(tempfile.mkdtemp(), "pool.json"))
 
 # ----------------------------------------------------------------- SHIM: pydantic
 pyd = types.ModuleType('pydantic')
