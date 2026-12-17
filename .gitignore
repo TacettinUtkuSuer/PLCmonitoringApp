@@ -2,6 +2,7 @@
 config.json
 presets.json
 pool.json
+userfx.json
 materials.json
 data/
 logs/

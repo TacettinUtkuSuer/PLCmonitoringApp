@@ -27,6 +27,7 @@ jobs:
       - run: python tests/test_source.py
       - run: python tests/test_version.py
       - run: python tests/test_conn.py
+      - run: python tests/test_userfx.py
 
   build:
     needs: test
